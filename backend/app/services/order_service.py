@@ -1,0 +1,2055 @@
+import json
+from datetime import datetime, timedelta
+
+from sqlalchemy import or_
+from sqlalchemy.orm import Session
+
+from app.models.config_option import ConfigOption
+from app.models.order import Order
+from app.models.order_item import OrderItem
+from app.models.erp_sync_record import ErpSyncRecord
+from app.models.order_change_log import OrderChangeLog
+from app.models.order_status_log import OrderStatusLog
+from app.models.order_tracking_log import OrderTrackingLog
+from app.models.order_tracking_no import OrderTrackingNo
+from app.models.system_api_config import SystemApiConfig
+from app.models.transit_sync_log import TransitSyncLog
+from app.schemas.order import (
+    BatchOrderCreateRequest,
+    OrderActionItem,
+    OrderActionRequest,
+    OrderCreateRequest,
+    OrderErpSyncRequest,
+    OrderTrackingCreateRequest,
+    OrderTrackingUpdateRequest,
+    OrderUpdateRequest,
+)
+from app.services.best800_service import lookup_best800_tracking
+from app.services.logistics_service import query_tracking_status
+from app.services.mulupost_service import lookup_mulupost_tracking
+from app.services.notification_service import create_purchase_confirm_notification, create_status_change_notifications
+from app.services.shipping_company_service import get_shipping_company_by_code_or_name
+from app.services.system_settings_service import (
+    BEST800_PROVIDER_CODE,
+    get_active_transit_warehouse_config,
+    list_active_transit_warehouse_configs,
+)
+
+
+FIELD_LABELS = {
+    "submit_user_name": "提交人姓名",
+    "product_name": "产品名称",
+    "product_code": "商品编码",
+    "goods_name": "商品名称",
+    "quantity": "数量",
+    "color": "颜色",
+    "country": "国家",
+    "erp_warehouse_region": "ERP仓库地区",
+    "supplier_name": "供应商/工厂",
+    "order_amount": "订单金额",
+    "purchase_confirm_status": "采购确认状态",
+    "current_status": "当前订单状态",
+    "factory_ship_date": "工厂发货日期",
+    "domestic_shipping_status": "国内物流签收状态",
+    "domestic_sea_fee": "国内海运费用",
+    "domestic_land_fee": "国内陆运费用",
+    "domestic_fee_unit_price": "国内运费单价",
+    "domestic_logistics_company": "国内物流公司",
+    "erp_shipping_no": "ERP船运号",
+    "erp_departure_time": "ERP开船时间",
+    "erp_expected_arrival_time": "ERP预计到港时间",
+    "erp_warehouse_arrival_time": "ERP到仓时间",
+    "erp_storage_no": "ERP入库单号",
+    "remark": "备注",
+    "payment_status": "付款状态",
+    "is_cancelled": "是否取消",
+    "cancel_reason": "取消原因",
+    "shipping_company": "快递公司",
+    "tracking_status": "物流单号状态",
+    "tracking_remark": "物流单号备注",
+}
+
+ERP_MANAGED_FIELDS = {
+    "erp_shipping_no",
+    "erp_departure_time",
+    "erp_expected_arrival_time",
+    "erp_warehouse_arrival_time",
+    "erp_storage_no",
+}
+
+TRANSIT_SYNC_AUTO_STATUSES = (
+    "ARRIVED_DOMESTIC_WAREHOUSE",
+    "OVERSEAS_SHIPPED",
+)
+
+
+ORDER_ACTIONS = {
+    "CREATED": [
+        {"code": "CONFIRM_PURCHASE", "label": "采购确认", "to_status": "CREATED"},
+        {"code": "START_SCHEDULING", "label": "进入排产", "to_status": "SCHEDULING"},
+        {"code": "MARK_READY_STOCK_DIRECT", "label": "标记现货直发", "to_status": "READY_STOCK_DIRECT"},
+        {"code": "CANCEL_ORDER", "label": "取消订单", "to_status": "CANCELLED"},
+    ],
+    "SCHEDULING": [
+        {"code": "START_PRODUCTION", "label": "进入生产", "to_status": "IN_PRODUCTION"},
+        {"code": "CANCEL_ORDER", "label": "取消订单", "to_status": "CANCELLED"},
+    ],
+    "IN_PRODUCTION": [
+        {"code": "MARK_FACTORY_SHIPPED", "label": "标记工厂已发货", "to_status": "FACTORY_SHIPPED"},
+        {"code": "CANCEL_ORDER", "label": "取消订单", "to_status": "CANCELLED"},
+    ],
+    "FACTORY_SHIPPED": [
+        {"code": "MARK_DOMESTIC_WAREHOUSE_ARRIVED", "label": "标记已到国内仓", "to_status": "ARRIVED_DOMESTIC_WAREHOUSE"},
+    ],
+    "ARRIVED_DOMESTIC_WAREHOUSE": [
+        {"code": "MARK_OVERSEAS_SHIPPED", "label": "标记已海外发货", "to_status": "OVERSEAS_SHIPPED"},
+    ],
+    "OVERSEAS_SHIPPED": [
+        {"code": "MARK_OVERSEAS_ARRIVED", "label": "标记已到海外仓", "to_status": "OVERSEAS_ARRIVED"},
+    ],
+    "OVERSEAS_ARRIVED": [
+        {"code": "MARK_DOMESTIC_FINISHED", "label": "标记订单完成", "to_status": "DOMESTIC_FINISHED"},
+    ],
+    "READY_STOCK_DIRECT": [
+        {"code": "MARK_DOMESTIC_FINISHED", "label": "标记订单完成", "to_status": "DOMESTIC_FINISHED"},
+    ],
+}
+
+STATUS_RANK = {
+    "CREATED": 1,
+    "SCHEDULING": 2,
+    "IN_PRODUCTION": 3,
+    "FACTORY_SHIPPED": 4,
+    "ARRIVED_DOMESTIC_WAREHOUSE": 5,
+    "OVERSEAS_SHIPPED": 6,
+    "OVERSEAS_ARRIVED": 7,
+    "DOMESTIC_FINISHED": 8,
+    "READY_STOCK_DIRECT": 8,
+    "CANCELLED": 99,
+}
+
+PREFETCHED_ORDER_ITEMS_ATTR = "_prefetched_order_items"
+
+
+def _generate_order_no() -> str:
+    return f"ORD{datetime.now().strftime('%Y%m%d%H%M%S%f')[:-3]}"
+
+
+def _build_order_summary_from_items(items: list[OrderItem], fallback_order_amount: float | None = None) -> dict:
+    if not items:
+        return {
+            "product_name": "",
+            "product_code": "",
+            "goods_name": "",
+            "quantity": 0,
+            "color": "",
+            "order_amount": fallback_order_amount,
+            "item_count": 0,
+            "total_quantity": 0,
+        }
+
+    first_item = items[0]
+    total_quantity = sum(item.quantity for item in items)
+    has_item_amounts = any(item.order_amount is not None for item in items)
+    total_amount = (
+        sum(float(item.order_amount or 0) for item in items)
+        if has_item_amounts
+        else fallback_order_amount
+    )
+    item_count = len(items)
+    has_multi_items = item_count > 1
+
+    return {
+        "product_name": first_item.product_name if not has_multi_items else f"{first_item.product_name} 等{item_count}件商品",
+        "product_code": first_item.product_code if not has_multi_items else f"{first_item.product_code} 等{item_count}项",
+        "goods_name": first_item.goods_name if not has_multi_items else f"{first_item.goods_name} 等{item_count}项",
+        "quantity": total_quantity,
+        "color": first_item.color if not has_multi_items else "多款",
+        "order_amount": total_amount if has_multi_items else (first_item.order_amount if first_item.order_amount is not None else fallback_order_amount),
+        "item_count": item_count,
+        "total_quantity": total_quantity,
+    }
+
+
+def _attach_order_item_summary(
+    order: Order,
+    items: list[OrderItem],
+    *,
+    fallback_order_amount: float | None = None,
+) -> Order:
+    setattr(order, PREFETCHED_ORDER_ITEMS_ATTR, items)
+    if not items:
+        order.item_count = 1
+        order.total_quantity = order.quantity
+        return order
+
+    summary = _build_order_summary_from_items(
+        items,
+        fallback_order_amount=(
+            fallback_order_amount
+            if fallback_order_amount is not None
+            else order.order_amount
+        ),
+    )
+    for field_name in ("product_name", "product_code", "goods_name", "quantity", "color", "order_amount", "item_count", "total_quantity"):
+        setattr(order, field_name, summary[field_name])
+    return order
+
+
+def get_prefetched_order_items(order: Order) -> list[OrderItem] | None:
+    return getattr(order, PREFETCHED_ORDER_ITEMS_ATTR, None)
+
+
+def list_order_items(db: Session, order_id: int) -> list[OrderItem]:
+    return (
+        db.query(OrderItem)
+        .filter(OrderItem.order_id == order_id)
+        .order_by(OrderItem.id.asc())
+        .all()
+    )
+
+
+def _create_order_items(
+    db: Session,
+    *,
+    order_id: int,
+    items: list[dict],
+):
+    for item in items:
+        db.add(
+            OrderItem(
+                order_id=order_id,
+                product_name=item["product_name"],
+                product_code=item["product_code"],
+                goods_name=item["goods_name"],
+                quantity=item["quantity"],
+                color=item["color"],
+                order_amount=item.get("order_amount"),
+                remark=item.get("remark"),
+            )
+        )
+
+
+def _replace_order_items(
+    db: Session,
+    *,
+    order_id: int,
+    items: list[dict],
+):
+    db.query(OrderItem).filter(OrderItem.order_id == order_id).delete()
+    _create_order_items(db, order_id=order_id, items=items)
+
+
+def hydrate_order_item_summary(db: Session, order: Order) -> Order:
+    items = list_order_items(db, order.id)
+    return _attach_order_item_summary(order, items, fallback_order_amount=order.order_amount)
+
+
+def hydrate_order_item_summaries(db: Session, orders: list[Order]) -> list[Order]:
+    if not orders:
+        return orders
+
+    order_ids = [order.id for order in orders]
+    grouped_items: dict[int, list[OrderItem]] = {}
+    items = (
+        db.query(OrderItem)
+        .filter(OrderItem.order_id.in_(order_ids))
+        .order_by(OrderItem.order_id.asc(), OrderItem.id.asc())
+        .all()
+    )
+    for item in items:
+        grouped_items.setdefault(item.order_id, []).append(item)
+
+    for order in orders:
+        order_items = grouped_items.get(order.id, [])
+        _attach_order_item_summary(order, order_items, fallback_order_amount=order.order_amount)
+    return orders
+
+
+def _get_available_action_dicts(current_status: str | None) -> list[dict]:
+    if not current_status:
+        return []
+    return ORDER_ACTIONS.get(current_status, [])
+
+
+def _has_tracking_numbers(db: Session, order_id: int) -> bool:
+    return (
+        db.query(OrderTrackingNo.id)
+        .filter(OrderTrackingNo.order_id == order_id)
+        .first()
+        is not None
+    )
+
+
+def _all_tracking_numbers_signed(db: Session, order_id: int) -> bool:
+    tracking_items = (
+        db.query(OrderTrackingNo.tracking_status)
+        .filter(
+            OrderTrackingNo.order_id == order_id,
+            OrderTrackingNo.is_deleted == 0,
+        )
+        .all()
+    )
+    if not tracking_items:
+        return False
+    return all(item.tracking_status == "\u5df2\u7b7e\u6536" for item in tracking_items)
+
+
+def _apply_all_tracking_signed_status_flow(
+    db: Session,
+    *,
+    order: Order,
+    tracking_status: str | None,
+    operator_id: int | None,
+    operator_name: str | None,
+    trigger_type: str,
+):
+    if tracking_status != "\u5df2\u7b7e\u6536":
+        return
+
+    if not _all_tracking_numbers_signed(db, order.id):
+        return
+
+    if STATUS_RANK.get(order.current_status, 0) < STATUS_RANK["ARRIVED_DOMESTIC_WAREHOUSE"]:
+        _move_order_to_status(
+            db,
+            order=order,
+            new_status="ARRIVED_DOMESTIC_WAREHOUSE",
+            operator_id=operator_id,
+            operator_name=operator_name,
+            trigger_type=trigger_type,
+            remark="\u672c\u5355\u6240\u6709\u7269\u6d41\u5355\u53f7\u5747\u5df2\u7b7e\u6536\uff0c\u81ea\u52a8\u66f4\u65b0\u4e3a\u5df2\u5230\u56fd\u5185\u4ed3",
+        )
+
+def _is_cross_border_region(warehouse_region: str | None) -> bool:
+    return "跨境" in (warehouse_region or "")
+
+
+def _is_local_region(warehouse_region: str | None) -> bool:
+    return "本土" in (warehouse_region or "")
+
+
+def _parse_transit_config_regions(warehouse_region: str | None) -> list[str]:
+    normalized = str(warehouse_region or "").strip()
+    if not normalized:
+        return []
+    return [item.strip() for item in normalized.split(",") if item.strip()]
+
+
+def _list_matching_transit_configs(
+    db: Session,
+    *,
+    warehouse_region: str | None,
+    allow_fallback_to_default: bool = True,
+) -> list[SystemApiConfig]:
+    configs = list_active_transit_warehouse_configs(db)
+    normalized_region = str(warehouse_region or "").strip()
+    if not normalized_region:
+        if not allow_fallback_to_default:
+            return []
+        return [item for item in configs if not _parse_transit_config_regions(item.warehouse_region)]
+
+    matched = [
+        item
+        for item in configs
+        if normalized_region in _parse_transit_config_regions(item.warehouse_region)
+    ]
+    if matched:
+        return matched
+    if not allow_fallback_to_default:
+        return []
+    return [item for item in configs if not _parse_transit_config_regions(item.warehouse_region)]
+
+
+def list_matching_transit_template_names(
+    db: Session,
+    *,
+    warehouse_region: str | None,
+    allow_fallback_to_default: bool = True,
+) -> list[str]:
+    names: list[str] = []
+    for item in _list_matching_transit_configs(
+        db,
+        warehouse_region=warehouse_region,
+        allow_fallback_to_default=allow_fallback_to_default,
+    ):
+        name = str(item.provider_name or "").strip()
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def _get_first_tracking_number(db: Session, order_id: int) -> OrderTrackingNo | None:
+    return (
+        db.query(OrderTrackingNo)
+        .filter(
+            OrderTrackingNo.order_id == order_id,
+            OrderTrackingNo.is_deleted == 0,
+        )
+        .order_by(OrderTrackingNo.created_at.asc(), OrderTrackingNo.id.asc())
+        .first()
+    )
+
+
+def _parse_transit_datetime(value: str | None) -> datetime | None:
+    normalized = str(value or "").strip()
+    if not normalized:
+        return None
+    for fmt in (
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%Y/%m/%d %H:%M:%S",
+        "%Y/%m/%d %H:%M",
+        "%Y-%m-%d",
+        "%Y/%m/%d",
+    ):
+        try:
+            return datetime.strptime(normalized, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def _has_recent_transit_sync(db: Session, order_id: int, interval_minutes: int, config_id: int | None) -> bool:
+    if interval_minutes <= 0 or config_id is None:
+        return False
+    latest_record = (
+        db.query(TransitSyncLog)
+        .filter(
+            TransitSyncLog.order_id == order_id,
+            TransitSyncLog.config_id == config_id,
+            TransitSyncLog.sync_status.in_(("SUCCESS", "NO_MATCH")),
+        )
+        .order_by(TransitSyncLog.started_at.desc(), TransitSyncLog.id.desc())
+        .first()
+    )
+    if latest_record is None:
+        return False
+    return latest_record.started_at >= datetime.now() - timedelta(minutes=interval_minutes)
+
+
+def _get_transit_source_type(provider_code: str | None) -> str:
+    return "BEST800" if str(provider_code or "").strip().lower() == BEST800_PROVIDER_CODE else "MULUPOST"
+
+
+def _list_candidate_orders_for_transit_sync(
+    db: Session,
+    *,
+    transit_config: SystemApiConfig,
+) -> list[Order]:
+    query = db.query(Order).filter(Order.current_status.in_(TRANSIT_SYNC_AUTO_STATUSES))
+    config_regions = _parse_transit_config_regions(transit_config.warehouse_region)
+    if config_regions:
+        query = query.filter(Order.erp_warehouse_region.in_(config_regions))
+    return query.order_by(Order.updated_at.asc(), Order.id.asc()).all()
+
+
+def run_transit_warehouse_config_sync(
+    db: Session,
+    *,
+    transit_config: SystemApiConfig,
+    trigger_type: str = "AUTO",
+    operator_id: int | None = None,
+    operator_name: str | None = None,
+) -> int:
+    candidate_orders = _list_candidate_orders_for_transit_sync(db, transit_config=transit_config)
+    target_order_ids: list[int] = []
+
+    for order in candidate_orders:
+        first_tracking = _get_first_tracking_number(db, order.id)
+        if first_tracking is None or not (first_tracking.tracking_no or "").strip():
+            ensure_local_order_erp_fields(
+                db,
+                order.id,
+                force=False,
+                trigger_type=trigger_type,
+                operator_id=operator_id,
+                operator_name=operator_name,
+                transit_config=transit_config,
+            )
+            continue
+
+        target_order_ids.append(order.id)
+
+    for order_id in target_order_ids:
+        ensure_local_order_erp_fields(
+            db,
+            order_id,
+            force=False,
+            trigger_type=trigger_type,
+            operator_id=operator_id,
+            operator_name=operator_name,
+            transit_config=transit_config,
+        )
+    return len(target_order_ids)
+
+
+def _resolve_country_by_warehouse_region(db: Session, warehouse_region: str | None) -> str | None:
+    region_value = (warehouse_region or "").strip()
+    if not region_value:
+        return None
+
+    option = (
+        db.query(ConfigOption)
+        .filter(
+            ConfigOption.config_type == "warehouse_region",
+            ConfigOption.config_value == region_value,
+        )
+        .first()
+    )
+    resolved_country = (option.country_value or "").strip() if option else ""
+    return resolved_country or None
+
+
+def _normalize_order_country(
+    db: Session,
+    *,
+    warehouse_region: str | None,
+    country: str | None,
+) -> str:
+    resolved_country = _resolve_country_by_warehouse_region(db, warehouse_region)
+    if resolved_country:
+        return resolved_country
+    return (country or "").strip()
+
+
+def list_order_actions(order: Order | None) -> list[OrderActionItem]:
+    if order is None:
+        return []
+    actions = _get_available_action_dicts(order.current_status)
+    if order.purchase_confirm_status == 1:
+        actions = [item for item in actions if item["code"] != "CONFIRM_PURCHASE"]
+    else:
+        actions = [
+            item
+            for item in actions
+            if item["code"] not in {"START_SCHEDULING", "MARK_READY_STOCK_DIRECT"}
+        ]
+    if order.current_status == "ARRIVED_DOMESTIC_WAREHOUSE" and _is_cross_border_region(order.erp_warehouse_region):
+        actions = []
+    return [OrderActionItem.model_validate(item) for item in actions]
+
+
+def _create_change_log(
+    db: Session,
+    *,
+    order_id: int,
+    field_name: str,
+    old_value,
+    new_value,
+    changed_by: int | None,
+    changed_by_name: str | None,
+):
+    db.add(
+        OrderChangeLog(
+            order_id=order_id,
+            field_name=field_name,
+            field_label=FIELD_LABELS.get(field_name, field_name),
+            old_value=None if old_value is None else str(old_value),
+            new_value=None if new_value is None else str(new_value),
+            changed_by=changed_by,
+            changed_by_name=changed_by_name,
+        )
+    )
+
+
+def _create_tracking_log(
+    db: Session,
+    *,
+    order_id: int,
+    tracking_id: int,
+    action_type: str,
+    old_status: str | None,
+    new_status: str | None,
+    old_remark: str | None,
+    new_remark: str | None,
+    old_signed_at: datetime | None,
+    new_signed_at: datetime | None,
+    operator_id: int | None,
+    operator_name: str | None,
+    source_payload: dict | str | None = None,
+):
+    payload = source_payload
+    if isinstance(source_payload, dict):
+        payload = json.dumps(source_payload, ensure_ascii=False)
+    db.add(
+        OrderTrackingLog(
+            order_id=order_id,
+            tracking_id=tracking_id,
+            action_type=action_type,
+            old_status=old_status,
+            new_status=new_status,
+            old_remark=old_remark,
+            new_remark=new_remark,
+            old_signed_at=old_signed_at,
+            new_signed_at=new_signed_at,
+            operator_id=operator_id,
+            operator_name=operator_name,
+            source_payload=payload,
+        )
+    )
+
+
+def _create_status_log(
+    db: Session,
+    *,
+    order: Order,
+    from_status: str | None,
+    to_status: str | None,
+    trigger_type: str,
+    trigger_by: int | None,
+    trigger_by_name: str | None,
+    trigger_remark: str | None,
+):
+    db.add(
+        OrderStatusLog(
+            order_id=order.id,
+            from_status=from_status,
+            to_status=to_status,
+            trigger_type=trigger_type,
+            trigger_by=trigger_by,
+            trigger_by_name=trigger_by_name,
+            trigger_remark=trigger_remark,
+        )
+    )
+    create_status_change_notifications(
+        db,
+        order=order,
+        from_status=from_status,
+        to_status=to_status,
+        trigger_by=trigger_by,
+        trigger_by_name=trigger_by_name,
+        trigger_type=trigger_type,
+        trigger_remark=trigger_remark,
+    )
+
+
+def _create_erp_sync_record(
+    db: Session,
+    *,
+    order_id: int,
+    sync_type: str,
+    field_name: str,
+    field_value,
+    sync_status: str,
+    source_type: str,
+    is_manual_override: int,
+    operator_id: int | None,
+    error_message: str | None = None,
+):
+    db.add(
+        ErpSyncRecord(
+            order_id=order_id,
+            sync_type=sync_type,
+            field_name=field_name,
+            field_value=None if field_value is None else str(field_value),
+            sync_status=sync_status,
+            source_type=source_type,
+            is_manual_override=is_manual_override,
+            error_message=error_message,
+            operator_id=operator_id,
+        )
+    )
+
+
+def _truncate_transit_log_message(message: str | None, max_length: int = 500) -> str | None:
+    text = str(message or "").strip()
+    if not text:
+        return None
+    if len(text) <= max_length:
+        return text
+    return f"{text[: max_length - 3]}..."
+
+
+def _create_transit_sync_log(
+    db: Session,
+    *,
+    config_id: int | None,
+    order: Order,
+    provider_code: str | None,
+    provider_name: str | None,
+    tracking_no: str | None,
+    erp_shipping_no: str | None,
+    trigger_type: str,
+    sync_status: str,
+    message: str | None,
+    source_payload: dict | str | None,
+    operator_id: int | None,
+    operator_name: str | None,
+    started_at: datetime,
+):
+    payload = source_payload
+    if isinstance(source_payload, dict):
+        payload = json.dumps(source_payload, ensure_ascii=False)
+    db.add(
+        TransitSyncLog(
+            config_id=config_id,
+            order_id=order.id,
+            order_no=order.order_no,
+            provider_code=provider_code,
+            provider_name=provider_name,
+            warehouse_region=order.erp_warehouse_region,
+            tracking_no=tracking_no,
+            erp_shipping_no=erp_shipping_no,
+            trigger_type=trigger_type,
+            sync_status=sync_status,
+            message=_truncate_transit_log_message(message),
+            source_payload=payload,
+            operator_id=operator_id,
+            operator_name=operator_name,
+            started_at=started_at,
+            finished_at=datetime.now(),
+        )
+    )
+
+
+def _has_manual_override(db: Session, order_id: int, field_name: str) -> bool:
+    record = (
+        db.query(ErpSyncRecord)
+        .filter(
+            ErpSyncRecord.order_id == order_id,
+            ErpSyncRecord.field_name == field_name,
+            ErpSyncRecord.is_manual_override == 1,
+            ErpSyncRecord.sync_status == "SUCCESS",
+        )
+        .order_by(ErpSyncRecord.sync_time.desc(), ErpSyncRecord.id.desc())
+        .first()
+    )
+    return record is not None
+
+
+def _update_order_shipping_status(
+    db: Session,
+    *,
+    order: Order,
+    tracking_status: str | None,
+    operator_id: int | None,
+    operator_name: str | None,
+):
+    if tracking_status == order.domestic_shipping_status:
+        return
+    _create_change_log(
+        db,
+        order_id=order.id,
+        field_name="domestic_shipping_status",
+        old_value=order.domestic_shipping_status,
+        new_value=tracking_status,
+        changed_by=operator_id,
+        changed_by_name=operator_name,
+    )
+    order.domestic_shipping_status = tracking_status
+
+
+def _promote_order_to_factory_shipped(
+    db: Session,
+    *,
+    order: Order,
+    operator_id: int | None,
+    operator_name: str | None,
+    remark: str,
+):
+    old_status = order.current_status
+    if STATUS_RANK.get(old_status, 0) >= STATUS_RANK["FACTORY_SHIPPED"]:
+        return
+
+    order.current_status = "FACTORY_SHIPPED"
+    _create_change_log(
+        db,
+        order_id=order.id,
+        field_name="current_status",
+        old_value=old_status,
+        new_value=order.current_status,
+        changed_by=operator_id,
+        changed_by_name=operator_name,
+    )
+    _create_status_log(
+        db,
+        order=order,
+        from_status=old_status,
+        to_status=order.current_status,
+        trigger_type="LOGISTICS",
+        trigger_by=operator_id,
+        trigger_by_name=operator_name,
+        trigger_remark=remark,
+        )
+
+
+def _should_default_payment_status_to_unpaid(order: Order, new_status: str) -> bool:
+    if (order.payment_status or "").strip():
+        return False
+    if new_status == "DOMESTIC_FINISHED":
+        return True
+    return new_status == "ARRIVED_DOMESTIC_WAREHOUSE" and _is_cross_border_region(order.erp_warehouse_region)
+
+
+def _apply_default_unpaid_payment_status(
+    db: Session,
+    *,
+    order: Order,
+    new_status: str,
+    operator_id: int | None,
+    operator_name: str | None,
+):
+    if not _should_default_payment_status_to_unpaid(order, new_status):
+        return
+    _create_change_log(
+        db,
+        order_id=order.id,
+        field_name="payment_status",
+        old_value=order.payment_status,
+        new_value="UNPAID",
+        changed_by=operator_id,
+        changed_by_name=operator_name,
+    )
+    order.payment_status = "UNPAID"
+
+
+def _move_order_to_status(
+    db: Session,
+    *,
+    order: Order,
+    new_status: str,
+    operator_id: int | None,
+    operator_name: str | None,
+    trigger_type: str,
+    remark: str,
+):
+    old_status = order.current_status
+    if old_status == new_status:
+        return
+
+    order.current_status = new_status
+    _create_change_log(
+        db,
+        order_id=order.id,
+        field_name="current_status",
+        old_value=old_status,
+        new_value=new_status,
+        changed_by=operator_id,
+        changed_by_name=operator_name,
+    )
+    _apply_default_unpaid_payment_status(
+        db,
+        order=order,
+        new_status=new_status,
+        operator_id=operator_id,
+        operator_name=operator_name,
+    )
+    _create_status_log(
+        db,
+        order=order,
+        from_status=old_status,
+        to_status=new_status,
+        trigger_type=trigger_type,
+        trigger_by=operator_id,
+        trigger_by_name=operator_name,
+        trigger_remark=remark,
+    )
+
+
+def _apply_post_sign_status_flow(
+    db: Session,
+    *,
+    order: Order,
+    tracking_status: str | None,
+    operator_id: int | None,
+    operator_name: str | None,
+    trigger_type: str,
+):
+    if tracking_status != "已签收":
+        return
+
+    if STATUS_RANK.get(order.current_status, 0) < STATUS_RANK["ARRIVED_DOMESTIC_WAREHOUSE"]:
+        _move_order_to_status(
+            db,
+            order=order,
+            new_status="ARRIVED_DOMESTIC_WAREHOUSE",
+            operator_id=operator_id,
+            operator_name=operator_name,
+            trigger_type=trigger_type,
+            remark="物流已签收，自动更新为已到国内仓",
+        )
+
+
+
+def _apply_storage_no_status_flow(
+    db: Session,
+    *,
+    order: Order,
+    operator_id: int | None,
+    operator_name: str | None,
+    trigger_type: str,
+):
+    if not order.erp_storage_no:
+        return
+    if not _is_local_region(order.erp_warehouse_region):
+        return
+    if STATUS_RANK.get(order.current_status, 0) < STATUS_RANK["OVERSEAS_ARRIVED"]:
+        _move_order_to_status(
+            db,
+            order=order,
+            new_status="OVERSEAS_ARRIVED",
+            operator_id=operator_id,
+            operator_name=operator_name,
+            trigger_type=trigger_type,
+            remark="检测到ERP入库单号，自动更新为海外已到仓",
+        )
+
+
+def _apply_departure_time_status_flow(
+    db: Session,
+    *,
+    order: Order,
+    operator_id: int | None,
+    operator_name: str | None,
+    trigger_type: str,
+):
+    if order.erp_departure_time is None:
+        return
+    if not _is_local_region(order.erp_warehouse_region):
+        return
+    if STATUS_RANK.get(order.current_status, 0) >= STATUS_RANK["OVERSEAS_SHIPPED"]:
+        return
+    _move_order_to_status(
+        db,
+        order=order,
+        new_status="OVERSEAS_SHIPPED",
+        operator_id=operator_id,
+        operator_name=operator_name,
+        trigger_type=trigger_type,
+        remark="检测到ERP开船时间，自动更新为海外已发货",
+    )
+
+
+def _apply_warehouse_arrival_time_status_flow(
+    db: Session,
+    *,
+    order: Order,
+    operator_id: int | None,
+    operator_name: str | None,
+    trigger_type: str,
+):
+    if order.erp_warehouse_arrival_time is None:
+        return
+    if not _is_local_region(order.erp_warehouse_region):
+        return
+    if order.erp_warehouse_arrival_time.date() >= datetime.now().date():
+        return
+    if STATUS_RANK.get(order.current_status, 0) >= STATUS_RANK["OVERSEAS_ARRIVED"]:
+        return
+    _move_order_to_status(
+        db,
+        order=order,
+        new_status="OVERSEAS_ARRIVED",
+        operator_id=operator_id,
+        operator_name=operator_name,
+        trigger_type=trigger_type,
+        remark="检测到ERP到仓时间早于同步当天，自动更新为海外已到仓",
+    )
+
+
+def list_orders(
+    db: Session,
+    page: int,
+    page_size: int,
+    keyword: str | None = None,
+    current_status: str | None = None,
+    current_statuses: list[str] | None = None,
+    purchase_confirm_status: int | None = None,
+    payment_status: str | None = None,
+    country: str | None = None,
+    erp_warehouse_region: str | None = None,
+    order_start_date: datetime | None = None,
+    order_end_date: datetime | None = None,
+    submit_user_id: int | None = None,
+):
+    query = db.query(Order)
+
+    if keyword:
+        keyword_like = f"%{keyword}%"
+        item_order_ids = (
+            db.query(OrderItem.order_id)
+            .filter(
+                or_(
+                    OrderItem.product_name.like(keyword_like),
+                    OrderItem.product_code.like(keyword_like),
+                    OrderItem.goods_name.like(keyword_like),
+                    OrderItem.color.like(keyword_like),
+                )
+            )
+            .distinct()
+        )
+        query = query.filter(
+            or_(
+                Order.order_no.like(keyword_like),
+                Order.submit_user_name.like(keyword_like),
+                Order.product_name.like(keyword_like),
+                Order.product_code.like(keyword_like),
+                Order.goods_name.like(keyword_like),
+                Order.id.in_(item_order_ids),
+            )
+        )
+
+    if current_statuses:
+        query = query.filter(Order.current_status.in_(current_statuses))
+    elif current_status:
+        query = query.filter(Order.current_status == current_status)
+
+    if purchase_confirm_status is not None:
+        query = query.filter(Order.purchase_confirm_status == purchase_confirm_status)
+
+    if payment_status:
+        query = query.filter(Order.payment_status == payment_status)
+
+    if country:
+        query = query.filter(Order.country == country)
+
+    if erp_warehouse_region:
+        query = query.filter(Order.erp_warehouse_region == erp_warehouse_region)
+
+    if order_start_date:
+        query = query.filter(Order.order_date >= order_start_date)
+
+    if order_end_date:
+        query = query.filter(Order.order_date < order_end_date)
+
+    if submit_user_id:
+        query = query.filter(Order.submit_user_id == submit_user_id)
+
+    total = query.count()
+    items = (
+        query.order_by(Order.created_at.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+        .all()
+    )
+    return hydrate_order_item_summaries(db, items), total
+
+
+def get_order_by_id(db: Session, order_id: int, *, hydrate_items: bool = True) -> Order | None:
+    order = db.query(Order).filter(Order.id == order_id).first()
+    if order is None:
+        return None
+    if hydrate_items:
+        return hydrate_order_item_summary(db, order)
+    return order
+
+
+def find_duplicate_orders(
+    db: Session,
+    *,
+    product_code: str,
+    color: str,
+    country: str,
+    limit: int = 5,
+) -> tuple[list[Order], int]:
+    item_order_ids = (
+        db.query(OrderItem.order_id)
+        .join(Order, Order.id == OrderItem.order_id)
+        .filter(
+            OrderItem.product_code == product_code,
+            OrderItem.color == color,
+            Order.country == country,
+            Order.is_cancelled == 0,
+        )
+        .distinct()
+        .subquery()
+    )
+    query = (
+        db.query(Order)
+        .filter(Order.id.in_(item_order_ids))
+        .order_by(Order.created_at.desc(), Order.id.desc())
+    )
+    orders = hydrate_order_item_summaries(db, query.limit(limit).all())
+    total = query.count()
+    return orders, total
+
+
+def _fetch_log_page(query, page: int, page_size: int):
+    total = query.count()
+    items = (
+        query
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+        .all()
+    )
+    return items, total
+
+
+def get_order_logs(
+    db: Session,
+    order_id: int,
+    *,
+    status_page: int = 1,
+    status_page_size: int = 5,
+    change_page: int = 1,
+    change_page_size: int = 5,
+    tracking_page: int = 1,
+    tracking_page_size: int = 5,
+) -> tuple[tuple[list[OrderStatusLog], int], tuple[list[OrderChangeLog], int], tuple[list[OrderTrackingLog], int]]:
+    status_query = (
+        db.query(OrderStatusLog)
+        .filter(OrderStatusLog.order_id == order_id)
+        .order_by(OrderStatusLog.created_at.desc(), OrderStatusLog.id.desc())
+    )
+    change_query = (
+        db.query(OrderChangeLog)
+        .filter(OrderChangeLog.order_id == order_id)
+        .order_by(OrderChangeLog.created_at.desc(), OrderChangeLog.id.desc())
+    )
+    tracking_query = (
+        db.query(OrderTrackingLog)
+        .filter(OrderTrackingLog.order_id == order_id)
+        .order_by(OrderTrackingLog.created_at.desc(), OrderTrackingLog.id.desc())
+    )
+    return (
+        _fetch_log_page(status_query, status_page, status_page_size),
+        _fetch_log_page(change_query, change_page, change_page_size),
+        _fetch_log_page(tracking_query, tracking_page, tracking_page_size),
+    )
+
+
+def list_order_tracking_numbers(db: Session, order_id: int) -> list[OrderTrackingNo]:
+    return (
+        db.query(OrderTrackingNo)
+        .filter(OrderTrackingNo.order_id == order_id, OrderTrackingNo.is_deleted == 0)
+        .order_by(OrderTrackingNo.created_at.desc(), OrderTrackingNo.id.desc())
+        .all()
+    )
+
+
+def create_order_tracking_number(
+    db: Session,
+    order_id: int,
+    payload: OrderTrackingCreateRequest,
+) -> OrderTrackingNo | None:
+    order = get_order_by_id(db, order_id)
+    if order is None:
+        return None
+    factory_ship_date = payload.factory_ship_date or order.factory_ship_date or datetime.now()
+    if order.factory_ship_date != factory_ship_date:
+        _create_change_log(
+            db,
+            order_id=order.id,
+            field_name="factory_ship_date",
+            old_value=order.factory_ship_date,
+            new_value=factory_ship_date,
+            changed_by=payload.created_by,
+            changed_by_name=payload.created_by_name,
+        )
+        order.factory_ship_date = factory_ship_date
+
+    tracking = OrderTrackingNo(
+        order_id=order_id,
+        tracking_no=payload.tracking_no,
+        shipping_company=payload.shipping_company,
+        transit_warehouse_code=payload.transit_warehouse_code,
+        tracking_status=payload.tracking_status,
+        tracking_remark=payload.tracking_remark,
+        logistics_remark=payload.logistics_remark,
+        signed_at=payload.signed_at,
+        created_by=payload.created_by,
+        updated_by=payload.created_by,
+    )
+    db.add(tracking)
+    db.flush()
+
+    _create_tracking_log(
+        db,
+        order_id=order_id,
+        tracking_id=tracking.id,
+        action_type="CREATE",
+        old_status=None,
+        new_status=tracking.tracking_status,
+        old_remark=None,
+        new_remark=tracking.tracking_remark,
+        old_signed_at=None,
+        new_signed_at=tracking.signed_at,
+        operator_id=payload.created_by,
+        operator_name=payload.created_by_name,
+        source_payload={"tracking_no": payload.tracking_no},
+    )
+    _promote_order_to_factory_shipped(
+        db,
+        order=order,
+        operator_id=payload.created_by,
+        operator_name=payload.created_by_name,
+        remark="新增物流单号自动更新为工厂已发货",
+    )
+    _update_order_shipping_status(
+        db,
+        order=order,
+        tracking_status=tracking.tracking_status,
+        operator_id=payload.created_by,
+        operator_name=payload.created_by_name,
+    )
+    _apply_all_tracking_signed_status_flow(
+        db,
+        order=order,
+        tracking_status=tracking.tracking_status,
+        operator_id=payload.created_by,
+        operator_name=payload.created_by_name,
+        trigger_type="LOGISTICS",
+    )
+    db.commit()
+    db.refresh(tracking)
+    return tracking
+
+
+def get_order_tracking_number_by_id(db: Session, order_id: int, tracking_id: int) -> OrderTrackingNo | None:
+    return (
+        db.query(OrderTrackingNo)
+        .filter(
+            OrderTrackingNo.order_id == order_id,
+            OrderTrackingNo.id == tracking_id,
+            OrderTrackingNo.is_deleted == 0,
+        )
+        .first()
+    )
+
+
+def update_order_tracking_number(
+    db: Session,
+    order_id: int,
+    tracking_id: int,
+    payload: OrderTrackingUpdateRequest,
+) -> OrderTrackingNo | None:
+    order = get_order_by_id(db, order_id)
+    if order is None:
+        return None
+
+    tracking = get_order_tracking_number_by_id(db, order_id, tracking_id)
+    if tracking is None:
+        return None
+
+    old_status = tracking.tracking_status
+    old_remark = tracking.tracking_remark
+    old_signed_at = tracking.signed_at
+
+    if "shipping_company" in payload.model_fields_set:
+        tracking.shipping_company = payload.shipping_company
+    if "transit_warehouse_code" in payload.model_fields_set:
+        tracking.transit_warehouse_code = payload.transit_warehouse_code
+    if payload.tracking_status is not None:
+        tracking.tracking_status = payload.tracking_status
+    if "tracking_remark" in payload.model_fields_set:
+        tracking.tracking_remark = payload.tracking_remark
+    if "logistics_remark" in payload.model_fields_set:
+        tracking.logistics_remark = payload.logistics_remark
+    if "signed_at" in payload.model_fields_set:
+        tracking.signed_at = payload.signed_at
+
+    if payload.updated_by is not None:
+        tracking.updated_by = payload.updated_by
+
+    _create_tracking_log(
+        db,
+        order_id=order_id,
+        tracking_id=tracking.id,
+        action_type="MANUAL_UPDATE",
+        old_status=old_status,
+        new_status=tracking.tracking_status,
+        old_remark=old_remark,
+        new_remark=tracking.tracking_remark,
+        old_signed_at=old_signed_at,
+        new_signed_at=tracking.signed_at,
+        operator_id=payload.updated_by,
+        operator_name=payload.updated_by_name,
+    )
+    _update_order_shipping_status(
+        db,
+        order=order,
+        tracking_status=tracking.tracking_status,
+        operator_id=payload.updated_by,
+        operator_name=payload.updated_by_name,
+    )
+    _apply_all_tracking_signed_status_flow(
+        db,
+        order=order,
+        tracking_status=tracking.tracking_status,
+        operator_id=payload.updated_by,
+        operator_name=payload.updated_by_name,
+        trigger_type="MANUAL",
+    )
+
+    db.commit()
+    db.refresh(tracking)
+    return tracking
+
+
+def sync_order_tracking_number(
+    db: Session,
+    order_id: int,
+    tracking_id: int,
+    *,
+    operator_id: int | None = None,
+    operator_name: str | None = None,
+) -> OrderTrackingNo | None:
+    order = get_order_by_id(db, order_id)
+    if order is None:
+        return None
+
+    tracking = get_order_tracking_number_by_id(db, order_id, tracking_id)
+    if tracking is None:
+        return None
+
+    company = get_shipping_company_by_code_or_name(db, tracking.shipping_company)
+    sync_result = query_tracking_status(
+        db,
+        company.company_code if company is not None else tracking.shipping_company,
+        tracking.tracking_no,
+        tracking.tracking_status,
+    )
+    old_status = tracking.tracking_status
+    old_remark = tracking.tracking_remark
+    old_signed_at = tracking.signed_at
+
+    tracking.tracking_status = sync_result.tracking_status
+    tracking.tracking_remark = sync_result.tracking_remark or tracking.tracking_remark
+    if sync_result.signed_at is not None:
+        tracking.signed_at = sync_result.signed_at
+    if operator_id is not None:
+        tracking.updated_by = operator_id
+
+    _create_tracking_log(
+        db,
+        order_id=order_id,
+        tracking_id=tracking.id,
+        action_type="API_SYNC",
+        old_status=old_status,
+        new_status=tracking.tracking_status,
+        old_remark=old_remark,
+        new_remark=tracking.tracking_remark,
+        old_signed_at=old_signed_at,
+        new_signed_at=tracking.signed_at,
+        operator_id=operator_id,
+        operator_name=operator_name,
+        source_payload=sync_result.source_payload,
+    )
+    _update_order_shipping_status(
+        db,
+        order=order,
+        tracking_status=tracking.tracking_status,
+        operator_id=operator_id,
+        operator_name=operator_name,
+    )
+    _apply_all_tracking_signed_status_flow(
+        db,
+        order=order,
+        tracking_status=tracking.tracking_status,
+        operator_id=operator_id,
+        operator_name=operator_name,
+        trigger_type="LOGISTICS",
+    )
+
+    db.commit()
+    db.refresh(tracking)
+    return tracking
+
+
+def create_order(db: Session, payload: OrderCreateRequest) -> Order:
+    normalized_country = _normalize_order_country(
+        db,
+        warehouse_region=payload.erp_warehouse_region,
+        country=payload.country,
+    )
+    order = Order(
+        order_no=payload.order_no or _generate_order_no(),
+        submit_user_id=payload.submit_user_id,
+        submit_user_name=payload.submit_user_name,
+        order_date=payload.order_date or datetime.now(),
+        product_name=payload.product_name,
+        product_code=payload.product_code,
+        goods_name=payload.goods_name,
+        quantity=payload.quantity,
+        color=payload.color,
+        country=normalized_country,
+        erp_warehouse_region=payload.erp_warehouse_region,
+        supplier_name=payload.supplier_name,
+        order_amount=payload.order_amount,
+        purchase_confirm_status=payload.purchase_confirm_status,
+        current_status=payload.current_status,
+        factory_ship_date=payload.factory_ship_date,
+        domestic_shipping_status=payload.domestic_shipping_status,
+        domestic_sea_fee=payload.domestic_sea_fee,
+        domestic_land_fee=payload.domestic_land_fee,
+        domestic_fee_unit_price=payload.domestic_fee_unit_price,
+        domestic_logistics_company=payload.domestic_logistics_company,
+        erp_shipping_no=payload.erp_shipping_no,
+        erp_departure_time=payload.erp_departure_time,
+        erp_expected_arrival_time=payload.erp_expected_arrival_time,
+        erp_warehouse_arrival_time=payload.erp_warehouse_arrival_time,
+        erp_storage_no=payload.erp_storage_no,
+        remark=payload.remark,
+        payment_status=payload.payment_status,
+        is_cancelled=payload.is_cancelled,
+        cancel_reason=payload.cancel_reason,
+        created_by=payload.created_by or payload.submit_user_id,
+        updated_by=payload.created_by or payload.submit_user_id,
+    )
+    db.add(order)
+    db.flush()
+    _create_order_items(
+        db,
+        order_id=order.id,
+        items=[
+            {
+                "product_name": payload.product_name,
+                "product_code": payload.product_code,
+                "goods_name": payload.goods_name,
+                "quantity": payload.quantity,
+                "color": payload.color,
+                "order_amount": payload.order_amount,
+                "remark": payload.remark,
+            }
+        ],
+    )
+
+    _create_status_log(
+        db,
+        order=order,
+        from_status=None,
+        to_status=order.current_status,
+        trigger_type="MANUAL",
+        trigger_by=payload.created_by or payload.submit_user_id,
+        trigger_by_name=payload.submit_user_name,
+        trigger_remark="创建订单",
+    )
+
+    db.commit()
+    db.refresh(order)
+    return hydrate_order_item_summary(db, order)
+
+
+def create_orders_batch(db: Session, payload: BatchOrderCreateRequest) -> Order:
+    summary_items = [
+        {
+            "product_name": item.product_name,
+            "product_code": item.product_code,
+            "goods_name": item.goods_name or item.product_name,
+            "quantity": item.quantity,
+            "color": item.color,
+            "order_amount": item.order_amount,
+            "remark": item.remark if item.remark is not None else payload.remark,
+        }
+        for item in payload.items
+    ]
+    summary = _build_order_summary_from_items(
+        [
+            OrderItem(
+                order_id=0,
+                product_name=item["product_name"],
+                product_code=item["product_code"],
+                goods_name=item["goods_name"],
+                quantity=item["quantity"],
+                color=item["color"],
+                order_amount=item["order_amount"],
+                remark=item["remark"],
+            )
+            for item in summary_items
+        ]
+    )
+    normalized_country = _normalize_order_country(
+        db,
+        warehouse_region=payload.erp_warehouse_region,
+        country=payload.country,
+    )
+    order = Order(
+        order_no=_generate_order_no(),
+        submit_user_id=payload.submit_user_id,
+        submit_user_name=payload.submit_user_name,
+        order_date=payload.order_date or datetime.now(),
+        product_name=summary["product_name"],
+        product_code=summary["product_code"],
+        goods_name=summary["goods_name"],
+        quantity=summary["quantity"],
+        color=summary["color"],
+        country=normalized_country,
+        erp_warehouse_region=payload.erp_warehouse_region,
+        supplier_name=payload.supplier_name,
+        order_amount=summary["order_amount"],
+        purchase_confirm_status=payload.purchase_confirm_status,
+        current_status=payload.current_status,
+        factory_ship_date=payload.factory_ship_date,
+        domestic_shipping_status=payload.domestic_shipping_status,
+        domestic_sea_fee=payload.domestic_sea_fee,
+        domestic_land_fee=payload.domestic_land_fee,
+        domestic_fee_unit_price=payload.domestic_fee_unit_price,
+        domestic_logistics_company=payload.domestic_logistics_company,
+        erp_shipping_no=payload.erp_shipping_no,
+        erp_departure_time=payload.erp_departure_time,
+        erp_expected_arrival_time=payload.erp_expected_arrival_time,
+        erp_warehouse_arrival_time=payload.erp_warehouse_arrival_time,
+        erp_storage_no=payload.erp_storage_no,
+        remark=payload.remark,
+        payment_status=payload.payment_status,
+        is_cancelled=payload.is_cancelled,
+        cancel_reason=payload.cancel_reason,
+        created_by=payload.created_by or payload.submit_user_id,
+        updated_by=payload.created_by or payload.submit_user_id,
+    )
+    db.add(order)
+    db.flush()
+    _create_order_items(db, order_id=order.id, items=summary_items)
+
+    _create_status_log(
+        db,
+        order=order,
+        from_status=None,
+        to_status=order.current_status,
+        trigger_type="MANUAL",
+        trigger_by=payload.created_by or payload.submit_user_id,
+        trigger_by_name=payload.submit_user_name,
+        trigger_remark="创建多商品订单",
+    )
+
+    db.commit()
+    db.refresh(order)
+    return hydrate_order_item_summary(db, order)
+
+
+def update_order(db: Session, order_id: int, payload: OrderUpdateRequest) -> Order | None:
+    order = get_order_by_id(db, order_id)
+    if order is None:
+        return None
+
+    update_data = payload.model_dump(exclude_unset=True)
+    updated_by = update_data.pop("updated_by", None)
+    updated_by_name = update_data.pop("updated_by_name", None)
+    item_updates = update_data.pop("items", None)
+    old_status = order.current_status
+
+    if "erp_warehouse_region" in update_data:
+        update_data["country"] = _normalize_order_country(
+            db,
+            warehouse_region=update_data.get("erp_warehouse_region"),
+            country=update_data.get("country", order.country),
+        )
+
+    if item_updates is not None:
+        normalized_items = [
+            {
+                "product_name": item["product_name"],
+                "product_code": item["product_code"],
+                "goods_name": item.get("goods_name") or item["product_name"],
+                "quantity": int(item["quantity"]),
+                "color": item["color"],
+                "order_amount": item.get("order_amount"),
+                "remark": item.get("remark"),
+            }
+            for item in item_updates
+        ]
+        summary = _build_order_summary_from_items(
+            [
+                OrderItem(
+                    order_id=order.id,
+                    product_name=item["product_name"],
+                    product_code=item["product_code"],
+                    goods_name=item["goods_name"],
+                    quantity=item["quantity"],
+                    color=item["color"],
+                    order_amount=item["order_amount"],
+                    remark=item["remark"],
+                )
+                for item in normalized_items
+            ]
+        )
+        update_data["product_name"] = summary["product_name"]
+        update_data["product_code"] = summary["product_code"]
+        update_data["goods_name"] = summary["goods_name"]
+        update_data["quantity"] = summary["quantity"]
+        update_data["color"] = summary["color"]
+        if "order_amount" not in update_data:
+            update_data["order_amount"] = summary["order_amount"]
+    elif "order_amount" in update_data:
+        existing_items = list_order_items(db, order.id)
+        if len(existing_items) == 1:
+            existing_items[0].order_amount = update_data["order_amount"]
+
+    for field_name, new_value in update_data.items():
+        old_value = getattr(order, field_name)
+        if old_value == new_value:
+            continue
+
+        setattr(order, field_name, new_value)
+        _create_change_log(
+            db,
+            order_id=order.id,
+            field_name=field_name,
+            old_value=old_value,
+            new_value=new_value,
+            changed_by=updated_by,
+            changed_by_name=updated_by_name,
+        )
+        if field_name in ERP_MANAGED_FIELDS:
+            _create_erp_sync_record(
+                db,
+                order_id=order.id,
+                sync_type="MANUAL",
+                field_name=field_name,
+                field_value=new_value,
+                sync_status="SUCCESS",
+                source_type="MANUAL",
+                is_manual_override=1,
+                operator_id=updated_by,
+            )
+
+    if item_updates is not None:
+        _replace_order_items(db, order_id=order.id, items=normalized_items)
+
+    if updated_by is not None:
+        order.updated_by = updated_by
+
+    if "current_status" in update_data and update_data["current_status"] != old_status:
+        _create_status_log(
+            db,
+            order=order,
+            from_status=old_status,
+            to_status=order.current_status,
+            trigger_type="MANUAL",
+            trigger_by=updated_by,
+            trigger_by_name=updated_by_name,
+            trigger_remark="更新订单状态",
+        )
+
+    if "erp_storage_no" in update_data and update_data["erp_storage_no"]:
+        _apply_storage_no_status_flow(
+            db,
+            order=order,
+            operator_id=updated_by,
+            operator_name=updated_by_name,
+            trigger_type="ERP" if updated_by is None else "MANUAL",
+        )
+    if "erp_departure_time" in update_data and update_data["erp_departure_time"]:
+        _apply_departure_time_status_flow(
+            db,
+            order=order,
+            operator_id=updated_by,
+            operator_name=updated_by_name,
+            trigger_type="ERP" if updated_by is None else "MANUAL",
+        )
+    if "erp_warehouse_arrival_time" in update_data and update_data["erp_warehouse_arrival_time"]:
+        _apply_warehouse_arrival_time_status_flow(
+            db,
+            order=order,
+            operator_id=updated_by,
+            operator_name=updated_by_name,
+            trigger_type="ERP" if updated_by is None else "MANUAL",
+        )
+
+    db.commit()
+    db.refresh(order)
+    return hydrate_order_item_summary(db, order)
+
+
+def sync_order_erp_fields(
+    db: Session,
+    order_id: int,
+    payload: OrderErpSyncRequest,
+    *,
+    ignore_manual_override: bool = False,
+) -> Order | None:
+    order = get_order_by_id(db, order_id)
+    if order is None:
+        return None
+
+    sync_data = payload.model_dump(
+        exclude={"sync_type", "source_type", "operator_id", "operator_name"},
+        exclude_unset=True,
+    )
+
+    if not sync_data:
+        return ensure_local_order_erp_fields(
+            db,
+            order_id,
+            force=True,
+            trigger_type="MANUAL",
+            operator_id=payload.operator_id,
+            operator_name=payload.operator_name,
+            ignore_manual_override=True,
+        )
+
+    for field_name, new_value in sync_data.items():
+        if field_name not in ERP_MANAGED_FIELDS:
+            continue
+
+        if not ignore_manual_override and _has_manual_override(db, order.id, field_name):
+            _create_erp_sync_record(
+                db,
+                order_id=order.id,
+                sync_type=payload.sync_type,
+                field_name=field_name,
+                field_value=new_value,
+                sync_status="IGNORED",
+                source_type=payload.source_type,
+                is_manual_override=0,
+                operator_id=payload.operator_id,
+                error_message="字段已被人工补录锁定，忽略ERP同步覆盖",
+            )
+            continue
+
+        old_value = getattr(order, field_name)
+        if old_value != new_value:
+            setattr(order, field_name, new_value)
+            _create_change_log(
+                db,
+                order_id=order.id,
+                field_name=field_name,
+                old_value=old_value,
+                new_value=new_value,
+                changed_by=payload.operator_id,
+                changed_by_name=payload.operator_name,
+            )
+
+        _create_erp_sync_record(
+            db,
+            order_id=order.id,
+            sync_type=payload.sync_type,
+            field_name=field_name,
+            field_value=new_value,
+            sync_status="SUCCESS",
+            source_type=payload.source_type,
+            is_manual_override=0,
+            operator_id=payload.operator_id,
+        )
+
+    if payload.operator_id is not None:
+        order.updated_by = payload.operator_id
+
+    _apply_storage_no_status_flow(
+        db,
+        order=order,
+        operator_id=payload.operator_id,
+        operator_name=payload.operator_name,
+        trigger_type=payload.source_type,
+    )
+    _apply_departure_time_status_flow(
+        db,
+        order=order,
+        operator_id=payload.operator_id,
+        operator_name=payload.operator_name,
+        trigger_type=payload.source_type,
+    )
+    _apply_warehouse_arrival_time_status_flow(
+        db,
+        order=order,
+        operator_id=payload.operator_id,
+        operator_name=payload.operator_name,
+        trigger_type=payload.source_type,
+    )
+
+    db.commit()
+    db.refresh(order)
+    return order
+
+
+def ensure_local_order_erp_fields(
+    db: Session,
+    order_id: int,
+    *,
+    force: bool = False,
+    trigger_type: str = "AUTO",
+    operator_id: int | None = None,
+    operator_name: str | None = None,
+    ignore_manual_override: bool = False,
+    transit_config: SystemApiConfig | None = None,
+) -> Order | None:
+    order = get_order_by_id(db, order_id)
+    if order is None:
+        return None
+    started_at = datetime.now()
+    # Scheduled transit sync now targets both "已到国内仓" and "海外已发货".
+    # Scheduled transit sync should also cover orders that are already overseas shipped.
+    is_manual_sync = trigger_type == "MANUAL" or order.current_status in TRANSIT_SYNC_AUTO_STATUSES
+
+    def log_skipped(message: str):
+        if trigger_type == "AUTO":
+            return
+        _create_transit_sync_log(
+            db,
+            config_id=None,
+            order=order,
+            provider_code=None,
+            provider_name=None,
+            tracking_no=None,
+            erp_shipping_no=None,
+            trigger_type=trigger_type,
+            sync_status="SKIPPED",
+            message=message,
+            source_payload=None,
+            operator_id=operator_id,
+            operator_name=operator_name,
+            started_at=started_at,
+        )
+        db.commit()
+
+    if not is_manual_sync and order.current_status not in TRANSIT_SYNC_AUTO_STATUSES:
+        log_skipped("当前订单状态未命中物流中转仓自动同步范围，未执行中转仓同步")
+        return order
+
+    first_tracking = _get_first_tracking_number(db, order.id)
+    if first_tracking is None or not (first_tracking.tracking_no or "").strip():
+        log_skipped("订单缺少可用的第一个物流单号，未执行中转仓同步")
+        return order
+
+    selected_transit_config = transit_config or get_active_transit_warehouse_config(
+        db,
+        provider_code=None,
+        warehouse_region=order.erp_warehouse_region,
+    )
+    if selected_transit_config is None:
+        log_skipped("未找到可用的物流中转仓模板，未执行中转仓同步")
+        return order
+
+    interval_minutes = int(selected_transit_config.polling_interval_minutes or 0)
+    source_type = _get_transit_source_type(selected_transit_config.provider_code)
+    if not force and _has_recent_transit_sync(db, order.id, interval_minutes, selected_transit_config.id):
+        log_skipped("距离上次同步时间过近，本次跳过")
+        return order
+
+    try:
+        if selected_transit_config.provider_code == BEST800_PROVIDER_CODE:
+            lookup_result = lookup_best800_tracking(db, selected_transit_config, first_tracking.tracking_no)
+        else:
+            lookup_result = lookup_mulupost_tracking(selected_transit_config, first_tracking.tracking_no)
+    except Exception as exc:  # noqa: BLE001
+        _create_transit_sync_log(
+            db,
+            config_id=selected_transit_config.id,
+            order=order,
+            provider_code=selected_transit_config.provider_code,
+            provider_name=selected_transit_config.provider_name,
+            tracking_no=first_tracking.tracking_no,
+            erp_shipping_no=None,
+            trigger_type=trigger_type,
+            sync_status="FAILED",
+            message=str(exc),
+            source_payload=None,
+            operator_id=operator_id,
+            operator_name=operator_name,
+            started_at=started_at,
+        )
+        db.commit()
+        return order
+
+    payload = OrderErpSyncRequest(
+        erp_shipping_no=lookup_result.shipping_no if lookup_result.matched else None,
+        erp_departure_time=_parse_transit_datetime(
+            lookup_result.estimated_departure or lookup_result.departure_time
+        ) if lookup_result.matched else None,
+        erp_expected_arrival_time=_parse_transit_datetime(
+            lookup_result.estimated_arrival
+        ) if lookup_result.matched else None,
+        erp_warehouse_arrival_time=_parse_transit_datetime(
+            lookup_result.delivered_time
+        ) if lookup_result.matched else None,
+        sync_type="AUTO",
+        source_type=source_type,
+        operator_id=operator_id,
+        operator_name=operator_name,
+    )
+    synced_order = sync_order_erp_fields(
+        db,
+        order.id,
+        payload,
+        ignore_manual_override=ignore_manual_override,
+    )
+    _create_transit_sync_log(
+        db,
+        config_id=selected_transit_config.id,
+        order=synced_order or order,
+        provider_code=selected_transit_config.provider_code,
+        provider_name=selected_transit_config.provider_name,
+        tracking_no=first_tracking.tracking_no,
+        erp_shipping_no=lookup_result.shipping_no if lookup_result.matched else None,
+        trigger_type=trigger_type,
+        sync_status="SUCCESS" if lookup_result.matched else "NO_MATCH",
+        message="同步成功" if lookup_result.matched else "未匹配到 Mulupost 结果，已清空对应 ERP 字段",
+        source_payload={
+            "matched": lookup_result.matched,
+            "shipping_no": lookup_result.shipping_no,
+            "estimated_departure": lookup_result.estimated_departure,
+            "departure_time": lookup_result.departure_time,
+            "estimated_arrival": lookup_result.estimated_arrival,
+            "delivered_time": lookup_result.delivered_time,
+        },
+        operator_id=operator_id,
+        operator_name=operator_name,
+        started_at=started_at,
+    )
+    db.commit()
+    if synced_order is not None:
+        db.refresh(synced_order)
+    return synced_order or order
+
+
+def sync_order_erp_via_transit_templates(
+    db: Session,
+    order_id: int,
+    *,
+    operator_id: int | None = None,
+    operator_name: str | None = None,
+) -> Order | None:
+    order = get_order_by_id(db, order_id)
+    if order is None:
+        return None
+
+    if order.current_status not in TRANSIT_SYNC_AUTO_STATUSES:
+        raise ValueError("TRANSIT_SYNC_STATUS_UNSUPPORTED")
+
+    warehouse_region = str(order.erp_warehouse_region or "").strip()
+    if not warehouse_region:
+        raise ValueError("TRANSIT_SYNC_WAREHOUSE_REGION_REQUIRED")
+
+    transit_configs = _list_matching_transit_configs(
+        db,
+        warehouse_region=warehouse_region,
+        allow_fallback_to_default=False,
+    )
+    if not transit_configs:
+        raise ValueError("TRANSIT_SYNC_CONFIG_NOT_FOUND")
+
+    latest_order = order
+    for transit_config in transit_configs:
+        latest_order = ensure_local_order_erp_fields(
+            db,
+            order.id,
+            force=True,
+            trigger_type="ERP",
+            operator_id=operator_id,
+            operator_name=operator_name,
+            ignore_manual_override=True,
+            transit_config=transit_config,
+        ) or latest_order
+
+    return latest_order
+
+
+def apply_order_action(
+    db: Session,
+    order_id: int,
+    action_code: str,
+    payload: OrderActionRequest,
+) -> Order | None:
+    order = get_order_by_id(db, order_id)
+    if order is None:
+        return None
+
+    action = next(
+        (item for item in _get_available_action_dicts(order.current_status) if item["code"] == action_code),
+        None,
+    )
+    if action is None:
+        raise ValueError("INVALID_ORDER_ACTION")
+
+    old_status = order.current_status
+    new_status = action["to_status"]
+
+    if action_code == "CONFIRM_PURCHASE":
+        if not (order.supplier_name or "").strip():
+            raise ValueError("SUPPLIER_REQUIRED")
+        if order.order_amount is None or float(order.order_amount) <= 0:
+            raise ValueError("ORDER_AMOUNT_REQUIRED")
+        if order.purchase_confirm_status != 1:
+            _create_change_log(
+                db,
+                order_id=order.id,
+                field_name="purchase_confirm_status",
+                old_value=order.purchase_confirm_status,
+                new_value=1,
+                changed_by=payload.operator_id,
+                changed_by_name=payload.operator_name,
+            )
+            order.purchase_confirm_status = 1
+            create_purchase_confirm_notification(
+                db,
+                order=order,
+                operator_id=payload.operator_id,
+                operator_name=payload.operator_name,
+            )
+        if payload.operator_id is not None:
+            order.updated_by = payload.operator_id
+        db.commit()
+        db.refresh(order)
+        return order
+
+    if action_code in {"START_SCHEDULING", "MARK_READY_STOCK_DIRECT"} and order.purchase_confirm_status != 1:
+        raise ValueError("PURCHASE_CONFIRM_REQUIRED")
+
+    if action_code in {"MARK_FACTORY_SHIPPED", "MARK_READY_STOCK_DIRECT"} and not _has_tracking_numbers(db, order.id):
+        raise ValueError("TRACKING_NO_REQUIRED")
+
+    if action_code == "MARK_OVERSEAS_SHIPPED" and not _is_local_region(order.erp_warehouse_region):
+        raise ValueError("INVALID_ORDER_ACTION")
+
+    if old_status != new_status:
+        order.current_status = new_status
+        _create_change_log(
+            db,
+            order_id=order.id,
+            field_name="current_status",
+            old_value=old_status,
+            new_value=new_status,
+            changed_by=payload.operator_id,
+            changed_by_name=payload.operator_name,
+        )
+
+    _apply_default_unpaid_payment_status(
+        db,
+        order=order,
+        new_status=new_status,
+        operator_id=payload.operator_id,
+        operator_name=payload.operator_name,
+    )
+
+    if new_status == "CANCELLED":
+        if order.is_cancelled != 1:
+            _create_change_log(
+                db,
+                order_id=order.id,
+                field_name="is_cancelled",
+                old_value=order.is_cancelled,
+                new_value=1,
+                changed_by=payload.operator_id,
+                changed_by_name=payload.operator_name,
+            )
+        order.is_cancelled = 1
+
+        if payload.remark and payload.remark != order.cancel_reason:
+            _create_change_log(
+                db,
+                order_id=order.id,
+                field_name="cancel_reason",
+                old_value=order.cancel_reason,
+                new_value=payload.remark,
+                changed_by=payload.operator_id,
+                changed_by_name=payload.operator_name,
+            )
+            order.cancel_reason = payload.remark
+
+    if payload.operator_id is not None:
+        order.updated_by = payload.operator_id
+
+    _create_status_log(
+        db,
+        order=order,
+        from_status=old_status,
+        to_status=new_status,
+        trigger_type="ACTION",
+        trigger_by=payload.operator_id,
+        trigger_by_name=payload.operator_name,
+        trigger_remark=action["label"] if not payload.remark else f'{action["label"]}: {payload.remark}',
+    )
+
+    if action_code == "MARK_OVERSEAS_ARRIVED":
+        _apply_storage_no_status_flow(
+            db,
+            order=order,
+            operator_id=payload.operator_id,
+            operator_name=payload.operator_name,
+            trigger_type="ACTION",
+        )
+
+    db.commit()
+    db.refresh(order)
+    return order
