@@ -1,26 +1,41 @@
-import request from "../utils/request";
+import request from '../utils/request';
 
-export const NOTIFICATION_CHANGED_EVENT = "notifications:changed";
+export const NOTIFICATION_CHANGED_EVENT = 'notifications:changed';
 
 export function getNotifications(params) {
   return request({
-    url: "/notifications",
-    method: "get",
+    url: '/notifications',
+    method: 'get',
     params
+  });
+}
+
+export function getPopupNotifications() {
+  return request({
+    url: '/notifications/popup-pending',
+    method: 'get'
+  });
+}
+
+export function sendAdminNotification(data) {
+  return request({
+    url: '/notifications/admin-send',
+    method: 'post',
+    data
   });
 }
 
 export function markNotificationRead(id) {
   return request({
-    url: `/notifications/${id}/read`,
-    method: "put"
+    url: '/notifications/' + id + '/read',
+    method: 'put'
   });
 }
 
 export function markAllNotificationsRead() {
   return request({
-    url: "/notifications/read-all",
-    method: "put"
+    url: '/notifications/read-all',
+    method: 'put'
   });
 }
 

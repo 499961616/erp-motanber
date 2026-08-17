@@ -1,4 +1,4 @@
-import requests
+﻿import requests
 from datetime import datetime
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
@@ -15,12 +15,12 @@ from app.services.notification_service import create_captcha_balance_low_notific
 
 EXPRESS_CONFIG_TYPE = "express_api"
 KUAIDI100_PROVIDER_CODE = "kuaidi100"
-KUAIDI100_PROVIDER_NAME = "快递100"
+KUAIDI100_PROVIDER_NAME = "\u5feb\u9012100"
 KUAIDI100_QUERY_URL = "https://poll.kuaidi100.com/poll/query.do"
 
 CAPTCHA_PLATFORM_CONFIG_TYPE = "captcha_platform"
 BINGTOP_PROVIDER_CODE = "bingtop"
-BINGTOP_PROVIDER_NAME = "冰拓打码平台"
+BINGTOP_PROVIDER_NAME = "\u51b0\u62d3\u6253\u7801\u5e73\u53f0"
 BINGTOP_API_URL = "http://www.bingtop.com/ocr/upload/"
 BINGTOP_POINTS_URL = "http://www.bingtop.com/ocr/check_points/"
 BINGTOP_BALANCE_THRESHOLD = 100
@@ -29,11 +29,30 @@ TRANSIT_WAREHOUSE_CONFIG_TYPE = "transit_warehouse"
 MULUPOST_PROVIDER_CODE = "mulupost"
 MULUPOST_PROVIDER_NAME = "Mulupost"
 BEST800_PROVIDER_CODE = "best800"
-BEST800_PROVIDER_NAME = "百世快递"
+BEST800_PROVIDER_NAME = "\u767e\u4e16\u5feb\u9012"
+BAOHAN_PROVIDER_CODE = "baohan"
+BAOHAN_PROVIDER_NAME = "\u5b9d\u6db5\u7269\u6d41"
 
 
 def _normalize_text(value: str | None) -> str:
     return str(value or "").strip()
+
+
+def _normalize_transit_log_message(message: str | None, sync_status: str | None) -> str | None:
+    text = _normalize_text(message)
+    if not text:
+        return None
+    if text and set(text) <= {"?"}:
+        defaults = {
+            "RUNNING": "\u540c\u6b65\u4e2d",
+            "SUCCESS": "\u540c\u6b65\u6210\u529f",
+            "NO_MATCH": "\u672a\u5339\u914d\u5230\u7269\u6d41\u4e2d\u8f6c\u4ed3\u7ed3\u679c",
+            "SKIPPED": "\u672a\u6267\u884c\u4e2d\u8f6c\u4ed3\u540c\u6b65",
+            "FAILED": "\u540c\u6b65\u5931\u8d25",
+            "IGNORED": "\u5df2\u5ffd\u7565",
+        }
+        return defaults.get(sync_status or "", "\u540c\u6b65\u7ed3\u679c\u672a\u77e5")
+    return text
 
 
 def _normalize_region_values(
@@ -364,6 +383,7 @@ def list_captcha_platform_configs(
     page: int = 1,
     page_size: int = 50,
     keyword: str | None = None,
+    refresh_balance: bool = False,
 ) -> tuple[list[SystemApiConfig], int]:
     items, total = _list_system_api_configs(
         db,
@@ -372,7 +392,11 @@ def list_captcha_platform_configs(
         page_size=page_size,
         keyword=keyword,
     )
-    return enrich_captcha_platform_balance(db, items), total
+    # GET 列表默认只返回已存的余额字段，不触发外呼刷新（保持只读语义）。
+    # 后台任务可显式传入 refresh_balance=True 调用 enrich 以刷新余额。
+    if refresh_balance:
+        items = enrich_captcha_platform_balance(db, items)
+    return items, total
 
 
 def get_active_captcha_platform_config(db: Session, provider_code: str = BINGTOP_PROVIDER_CODE) -> SystemApiConfig | None:
@@ -591,7 +615,7 @@ def list_transit_sync_logs(
                 "erp_shipping_no": item.erp_shipping_no,
                 "trigger_type": item.trigger_type,
                 "sync_status": item.sync_status,
-                "message": item.message,
+                "message": _normalize_transit_log_message(item.message, item.sync_status),
                 "operator_name": item.operator_name,
                 "started_at": _format_dt(item.started_at),
                 "finished_at": _format_dt(item.finished_at),

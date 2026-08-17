@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
-from app.core.auth import require_roles
+from app.core.auth import get_current_user, require_roles
 from app.core.database import get_db
 from app.models.user import User
 from app.schemas.system_settings import (
@@ -195,7 +195,7 @@ def get_transit_warehouse_configs(
     page_size: int = Query(default=50, ge=1, le=200),
     keyword: str | None = Query(default=None),
     db: Session = Depends(get_db),
-    _: User = Depends(settings_user),
+    _: User = Depends(get_current_user),
 ):
     items, total = list_transit_warehouse_configs(db, page=page, page_size=page_size, keyword=keyword)
     return TransitWarehouseConfigListResponse(

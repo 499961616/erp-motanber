@@ -108,7 +108,7 @@
         </div>
 
         <el-table :data="orders" v-loading="loading" stripe row-class-name="clickable-row" @row-click="openDetailDrawer">
-        <el-table-column v-if="canViewSubmitMetaColumns" prop="submit_user_name" label="下单人" width="120" />
+        <el-table-column prop="submit_user_name" label="下单人" width="120" />
         <el-table-column label="下单时间" width="180">
           <template #default="{ row }">
             {{ formatDateTime(row.order_date) }}
@@ -146,8 +146,8 @@
         <el-table-column prop="erp_warehouse_region" label="ERP仓库地区" min-width="180" />
         <el-table-column prop="current_status" label="状态" width="150">
           <template #default="{ row }">
-            <el-tag effect="light" round :class="getStatusTagClass(row.current_status)">
-              {{ formatStatus(row.current_status) }}
+            <el-tag effect="light" round :class="getStatusTagClass(getDisplayOrderStatus(row))">
+              {{ formatStatus(getDisplayOrderStatus(row)) }}
             </el-tag>
           </template>
         </el-table-column>
@@ -184,7 +184,7 @@
     <el-dialog
       v-model="dialogVisible"
       :title="isEdit ? '编辑订单' : '新建订单'"
-      width="920px"
+      width="1080px"
       class="order-dialog"
       destroy-on-close
     >
@@ -198,7 +198,7 @@
         <div class="dialog-section">
           <div class="section-title">基础信息</div>
           <el-row :gutter="12" class="base-info-grid">
-          <el-col :span="10">
+          <el-col :span="12">
             <el-form-item label="下单时间" prop="order_date">
               <el-date-picker
                 v-model="form.order_date"
@@ -290,7 +290,7 @@
               <el-input-number v-model="form.quantity" :min="1" class="full-width" />
             </el-form-item>
           </el-col>
-          <el-col :span="14">
+          <el-col :span="24">
             <el-form-item label="国家 / 仓区" prop="country">
               <el-cascader
                 v-model="selectedCountryWarehousePath"
@@ -299,7 +299,7 @@
                 filterable
                 :options="countryWarehouseOptions"
                 :props="countryWarehouseProps"
-                placeholder="请先选择国家，再选择 ERP 仓库地区"
+                placeholder="请选择国家、ERP 仓库地区、仓库地址"
                 @change="handleCountryWarehousePathChange"
               />
             </el-form-item>
@@ -310,10 +310,38 @@
           <div class="dialog-section">
             <div class="section-title section-title--inline">
               <span>&#x5546;&#x54c1;&#x660e;&#x7ec6;</span>
-              <el-button type="primary" plain size="small" @click="addOrderItem">&#x65b0;&#x589e;&#x5546;&#x54c1;</el-button>
+              <div class="order-import-actions">
+                <el-button
+                  plain
+                  size="small"
+                  :disabled="!canUseOrderImport"
+                  :loading="orderImportDownloading"
+                  @click="handleDownloadOrderImportTemplate"
+                >
+                  下载模板
+                </el-button>
+                <el-upload
+                  ref="orderImportUploadRef"
+                  :auto-upload="false"
+                  :show-file-list="false"
+                  accept=".xlsx"
+                  :disabled="!canUseOrderImport || orderImportUploading"
+                  :on-change="handleOrderImportChange"
+                >
+                  <el-button
+                    plain
+                    size="small"
+                    :disabled="!canUseOrderImport"
+                    :loading="orderImportUploading"
+                  >
+                    导入 Excel
+                  </el-button>
+                </el-upload>
+                <el-button type="primary" plain size="small" @click="addOrderItem">&#x65b0;&#x589e;&#x5546;&#x54c1;</el-button>
+              </div>
             </div>
-            <div v-if="!form.country || !form.erp_warehouse_region" class="form-inline-tip">
-              请先选择国家和 ERP 仓库地区，再选择商品。
+            <div v-if="!form.country || !form.erp_warehouse_region || !form.erp_warehouse_address" class="form-inline-tip">
+              请先选择国家、ERP 仓库地区和仓库地址，再选择商品。
             </div>
             <div class="multi-item-list">
               <div v-for="(item, index) in orderItems" :key="index" class="multi-item-card">
@@ -450,6 +478,16 @@
           <el-col v-if="canManageCommercialFields && isEdit" :span="12">
             <el-form-item label="订单金额" prop="order_amount">
               <el-input-number v-model="form.order_amount" :min="0" :precision="2" class="full-width" />
+            </el-form-item>
+          </el-col>
+          <el-col v-if="canManageCommercialFields && !isCrossBorderForm" :span="12">
+            <el-form-item label="海运/空运费用" prop="first_leg_fee_amount">
+              <el-input-number v-model="form.first_leg_fee_amount" :min="0" :precision="2" class="full-width" />
+            </el-form-item>
+          </el-col>
+          <el-col v-if="canManageCommercialFields" :span="12">
+            <el-form-item label="国内运费">
+              <el-input-number v-model="form.domestic_sea_fee" :min="0" :precision="2" class="full-width" />
             </el-form-item>
           </el-col>
           <el-col :span="24">
@@ -612,8 +650,8 @@
             <span class="detail-hero-eyebrow">订单详情</span>
             <div class="detail-hero-title-row">
               <h2>{{ detail.order_no }}</h2>
-              <el-tag effect="light" round :class="getStatusTagClass(detail.current_status)">
-                {{ formatStatus(detail.current_status) }}
+              <el-tag effect="light" round :class="getStatusTagClass(getDisplayOrderStatus(detail))">
+                {{ formatStatus(getDisplayOrderStatus(detail)) }}
               </el-tag>
             </div>
             <p>下单人：{{ detail.submit_user_name }} · 下单时间：{{ formatDateTime(detail.order_date) }}</p>
@@ -692,7 +730,31 @@
             <el-table-column prop="product_code" label="SKU" min-width="140" />
             <el-table-column prop="color" label="颜色" width="120" />
             <el-table-column prop="quantity" label="数量" width="100" />
-            <el-table-column prop="remark" label="备注" min-width="220" show-overflow-tooltip>
+            <el-table-column v-if="canViewCommercialFields" label="产品单价" width="130" align="right">
+              <template #default="{ row }">
+                {{ formatItemUnitPrice(row) }}
+              </template>
+            </el-table-column>
+            <el-table-column v-if="canViewCommercialFields" label="产品总金额" width="150" align="right">
+              <template #default="{ row }">
+                <template v-if="canInlineEditCommercialFields">
+                  <el-input-number
+                    v-model="row.order_amount"
+                    :min="0"
+                    :precision="2"
+                    :controls="false"
+                    size="small"
+                    style="width:110px"
+                    :class="{ 'item-amount-error': confirmItemAmountErrors[row.id || $index] }"
+                    @change="delete confirmItemAmountErrors[row.id || $index]; recalcOrderTotalFromItems()"
+                  />
+                </template>
+                <template v-else>
+                  {{ formatItemAmount(row) }}
+                </template>
+              </template>
+            </el-table-column>
+            <el-table-column prop="remark" label="备注" min-width="200" show-overflow-tooltip>
               <template #default="{ row }">
                 {{ row.remark || "-" }}
               </template>
@@ -717,8 +779,8 @@
               <div>
                 <span>当前状态</span>
                 <strong>
-                  <el-tag effect="light" round :class="getStatusTagClass(detail.current_status)">
-                    {{ formatStatus(detail.current_status) }}
+                  <el-tag effect="light" round :class="getStatusTagClass(getDisplayOrderStatus(detail))">
+                    {{ formatStatus(getDisplayOrderStatus(detail)) }}
                   </el-tag>
                 </strong>
               </div>
@@ -756,6 +818,31 @@
                   @input="clearConfirmInlineError('amount')"
                 />
               </div>
+              <div v-if="canViewCommercialFields && !isCrossBorderWarehouse">
+                <span>海运/空运费用</span>
+                <strong v-if="!canInlineEditCommercialFields">{{ detail.first_leg_fee_amount ?? "-" }}</strong>
+                <el-input-number
+                  v-else
+                  v-model="detail.first_leg_fee_amount"
+                  :min="0"
+                  :precision="2"
+                  :controls="false"
+                  :class="['detail-inline-field', { 'detail-inline-field-invalid': confirmInlineErrors.firstLegFee }]"
+                  @input="clearConfirmInlineError('firstLegFee')"
+                />
+              </div>
+              <div v-if="canViewCommercialFields">
+                <span>国内运费</span>
+                <strong v-if="!canInlineEditCommercialFields">{{ Number(detail.domestic_sea_fee) || '-' }}</strong>
+                <el-input-number
+                  v-else
+                  v-model="detail.domestic_sea_fee"
+                  :min="0"
+                  :precision="2"
+                  :controls="false"
+                  class="detail-inline-field"
+                />
+              </div>
               <div><span>备注</span><strong>{{ detail.remark || "-" }}</strong></div>
             </div>
           </div>
@@ -769,7 +856,7 @@
               <div v-if="showErpActions" class="erp-actions">
                 <el-button link type="primary" @click="openErpDialog('manual')">ERP补录</el-button>
                 <template v-if="showTransitErpSyncAction">
-                  <el-button link :loading="erpSyncing" @click="runErpSyncScript">ERP同步</el-button>
+                  <el-button link :loading="erpSyncing" :disabled="erpSyncing" @click="runErpSyncScript">ERP同步</el-button>
                   <span class="erp-actions__template">物流中转仓：{{ matchedTransitTemplateLabel }}</span>
                 </template>
               </div>
@@ -975,6 +1062,21 @@
                     </div>
                   </el-option>
                 </el-select>
+                <el-select
+                  v-model="trackingForm.transit_warehouse_code"
+                  class="tracking-form__transit"
+                  clearable
+                  filterable
+                  placeholder="同步中转仓"
+                  :disabled="trackingLocked"
+                >
+                  <el-option
+                    v-for="item in transitWarehouseOptions"
+                    :key="item.value"
+                    :label="item.label"
+                    :value="item.value"
+                  />
+                </el-select>
                 <el-select v-model="trackingForm.tracking_status" placeholder="状态" :disabled="trackingLocked">
                   <el-option label="待揽收" value="待揽收" />
                   <el-option label="运输中" value="运输中" />
@@ -993,6 +1095,11 @@
               <el-table-column label="快递公司" min-width="160">
                 <template #default="{ row }">
                   {{ formatShippingCompany(row.shipping_company) }}
+                </template>
+              </el-table-column>
+              <el-table-column label="同步中转仓" min-width="160">
+                <template #default="{ row }">
+                  {{ formatTransitWarehouse(row.transit_warehouse_code) }}
                 </template>
               </el-table-column>
               <el-table-column prop="tracking_status" label="状态" width="120" />
@@ -1252,6 +1359,22 @@
             </el-option>
           </el-select>
         </el-form-item>
+        <el-form-item label="同步中转仓">
+          <el-select
+            v-model="trackingDialog.transit_warehouse_code"
+            class="full-width"
+            clearable
+            filterable
+            placeholder="不指定则按订单仓库地区匹配"
+          >
+            <el-option
+              v-for="item in transitWarehouseOptions"
+              :key="item.value"
+              :label="item.label"
+              :value="item.value"
+            />
+          </el-select>
+        </el-form-item>
         <el-form-item label="物流状态">
           <el-select v-model="trackingDialog.tracking_status" class="full-width">
             <el-option label="待揽收" value="待揽收" />
@@ -1333,7 +1456,7 @@ import { getOrderAvailableProducts, getOrderFormOptions } from "../api/config";
 import { getInventoryStocks } from "../api/inventory";
 import { emitNotificationChanged, markNotificationRead } from "../api/notification";
 import MainLayout from "../layouts/MainLayout.vue";
-import { getTransitSyncLogs } from "../api/systemSettings";
+import { getTransitSyncLogs, getTransitWarehouseConfigs } from "../api/systemSettings";
 import {
   applyOrderAction,
   checkDuplicateOrder,
@@ -1342,10 +1465,12 @@ import {
   createOrderTrackingNumber,
   deleteOrderAttachment,
   deleteOrderTransferScreenshot,
+  downloadOrderImportTemplate,
   getOrderAttachments,
   getOrderDetail,
   getOrderList,
   getOrderLogs,
+  importOrderItems,
   syncOrderErpFields,
   syncOrderTrackingNumber,
   updateOrder,
@@ -1354,6 +1479,7 @@ import {
   uploadOrderTransferScreenshot
 } from "../api/order";
 import { getCurrentUser, hasAnyRole } from "../utils/auth";
+import { buildSkuKey, downloadBlob, formatDateTime, getPublicFileUrl, normalizeSkuKeyPart, parseWarehouseAddresses } from "../utils/common";
 
 const route = useRoute();
 const router = useRouter();
@@ -1383,6 +1509,7 @@ const editingItemCount = ref(1);
 const formRef = ref(null);
 const editTransferUploadRef = ref(null);
 const transferUploadRef = ref(null);
+const orderImportUploadRef = ref(null);
 const orderScreenshotTrackRef = ref(null);
 const transferScreenshotTrackRef = ref(null);
 const trackingSectionRef = ref(null);
@@ -1405,6 +1532,8 @@ const editTransferScreenshots = ref([]);
 const pendingEditTransferScreenshotPreviews = ref([]);
 const deletingTransferScreenshotId = ref(null);
 const editTransferScreenshotSubmitting = ref(false);
+const orderImportDownloading = ref(false);
+const orderImportUploading = ref(false);
 const orderScreenshotsExpanded = ref(false);
 const statusLogsExpanded = ref(false);
 const statusLogsPage = ref(1);
@@ -1440,12 +1569,14 @@ const detailLogs = reactive({
 const transitDetailLogs = ref([]);
 const confirmInlineErrors = reactive({
   supplier: false,
-  amount: false
+  amount: false,
+  firstLegFee: false
 });
 
 const trackingForm = reactive({
   factory_ship_date: "",
   shipping_company: "",
+  transit_warehouse_code: "",
   tracking_no: "",
   tracking_status: "待揽收",
   logistics_remark: ""
@@ -1456,6 +1587,7 @@ const trackingDialog = reactive({
   id: null,
   tracking_no: "",
   shipping_company: "",
+  transit_warehouse_code: "",
   tracking_status: "待揽收",
   logistics_remark: "",
   signed_at: ""
@@ -1486,9 +1618,11 @@ const orderDateRange = ref([]);
 let searchDebounceTimer = null;
 let detailRequestToken = 0;
 let productOptionsRequestToken = 0;
+const WAIT_PURCHASE_CONFIRM_STATUS = "WAIT_PURCHASE_CONFIRM";
 const pendingDetailRequest = ref(null);
-
+const confirmItemAmountErrors = ref({});
 const statusOptions = [
+  { label: "等待采购确认", value: WAIT_PURCHASE_CONFIRM_STATUS },
   { label: "已下单", value: "CREATED" },
   { label: "排产中", value: "SCHEDULING" },
   { label: "生产中", value: "IN_PRODUCTION" },
@@ -1498,14 +1632,19 @@ const statusOptions = [
   { label: "海外已发货", value: "OVERSEAS_SHIPPED" },
   { label: "海外已到仓", value: "OVERSEAS_ARRIVED" },
   { label: "已完成", value: "DOMESTIC_FINISHED" },
+  { label: "作废申请中", value: "VOID_REQUESTED" },
+  { label: "已作废", value: "VOIDED" },
   { label: "已取消", value: "CANCELLED" }
 ];
 const activeStatusLabel = computed(() => {
   if (query.current_statuses === "DOMESTIC_FINISHED,READY_STOCK_DIRECT") {
     return "已完成";
   }
+  if (query.current_status === WAIT_PURCHASE_CONFIRM_STATUS) {
+    return "等待采购确认";
+  }
   if (query.current_status === "CREATED" && String(query.purchase_confirm_status) === "0") {
-    return "\u5df2\u4e0b\u5355\u5f85\u786e\u8ba4";
+    return "等待采购确认";
   }
   if (!query.current_status) {
     return "全部状态";
@@ -1554,7 +1693,7 @@ const filteredSingleProductOptions = computed(() =>
 );
 
 const currentProductNode = computed(() =>
-  formOptions.product_tree.find((item) => item.product_name === form.product_name) || null
+  productNameOptions.value.find((item) => item.product_name === form.product_name) || null
 );
 
 function getProductNodeByName(productName) {
@@ -1649,10 +1788,17 @@ const countryWarehouseOptions = computed(() =>
     label: country.config_value,
     children: (formOptions.warehouse_regions || [])
       .filter((item) => String(item.country_value || "").trim() === String(country.config_value || "").trim())
-      .map((item) => ({
-        value: item.config_value,
-        label: item.config_value
-      }))
+      .map((item) => {
+        const addresses = parseWarehouseAddresses(item.warehouse_address);
+        return {
+          value: item.config_value,
+          label: item.config_value,
+          children: addresses.map((address) => ({
+            value: address,
+            label: address
+          }))
+        };
+      })
   }))
 );
 const countryWarehouseProps = {
@@ -1676,6 +1822,13 @@ const selectedWarehouseRegionOption = computed(
     ) || null
 );
 const shippingCompanyOptions = computed(() => formOptions.shipping_companies || []);
+const transitWarehouseOptions = computed(() =>
+  (formOptions.transit_warehouses || []).map((item) => ({
+    value: String(item.id),
+    label: item.provider_name || item.provider_code,
+    provider_code: item.provider_code
+  }))
+);
 const filteredTrackingShippingCompanyOptions = computed(() =>
   filterShippingCompanies(trackingShippingCompanyKeyword.value)
 );
@@ -1713,13 +1866,13 @@ const showTransitDetailLogPagination = computed(
 const isAdmin = computed(() => userRoles.includes("admin"));
 const isPurchaser = computed(() => userRoles.includes("purchaser"));
 const isNormalUser = computed(() => userRoles.includes("user") && !isAdmin.value && !isPurchaser.value);
-const canViewSubmitMetaColumns = computed(() => isAdmin.value || isPurchaser.value);
 const canManageCommercialFields = computed(() => isAdmin.value || isPurchaser.value);
 const canViewCommercialFields = computed(() => isAdmin.value || isPurchaser.value);
 const canViewLogisticsFinanceFields = computed(() => isAdmin.value || isPurchaser.value);
 const canViewErpRestrictedFields = computed(() => isAdmin.value || isPurchaser.value);
 const canManageErpFields = computed(() => isAdmin.value || isPurchaser.value);
 const isCrossBorderWarehouse = computed(() => (detail.value?.erp_warehouse_region || "").includes("跨境"));
+const isCrossBorderForm = computed(() => (form.erp_warehouse_region || "").includes("跨境"));
 const showErpActions = computed(() => canManageErpFields.value && !isCrossBorderWarehouse.value);
 const matchedTransitTemplateNames = computed(() => {
   const names = detail.value?.matched_transit_template_names;
@@ -1737,11 +1890,8 @@ const canInlineEditCommercialFields = computed(
 const canInlineEditPaymentStatus = computed(
   () =>
     canViewLogisticsFinanceFields.value &&
-    (
-      (isCrossBorderWarehouse.value && detail.value?.current_status === "ARRIVED_DOMESTIC_WAREHOUSE") ||
-      (!isCrossBorderWarehouse.value && detail.value?.current_status === "DOMESTIC_FINISHED")
-    ) &&
-    detail.value?.is_cancelled !== 1
+    detail.value?.is_cancelled !== 1 &&
+    detail.value?.purchase_confirm_status === 1
 );
 
 const existingPreviewUrls = computed(() =>
@@ -1778,6 +1928,9 @@ const canManageTracking = computed(() => hasAnyRole(["admin", "purchaser"]));
 const trackingLocked = computed(() => canManageTracking.value && detail.value?.purchase_confirm_status !== 1);
 const showTrackingLockedTip = computed(() => trackingLocked.value);
 const isMultiItemEdit = computed(() => isEdit.value && editingItemCount.value > 1);
+const canUseOrderImport = computed(
+  () => Boolean(form.country && form.erp_warehouse_region && form.erp_warehouse_address)
+);
 
 const validateCountryWarehouseSelection = (_rule, _value, callback) => {
   if (!form.country || !form.erp_warehouse_region) {
@@ -1848,6 +2001,7 @@ const formRules = computed(() => {
   if (canManageCommercialFields.value) {
     rules.supplier_name = [{ required: true, message: "请选择供应商", trigger: "change" }];
     rules.order_amount = [{ validator: validateOrderAmount, trigger: "change" }];
+    rules.first_leg_fee_amount = [{ validator: validateOrderAmount, trigger: "change" }];
   }
 
   return rules;
@@ -1863,8 +2017,11 @@ function createDefaultForm() {
     color: "",
     country: "",
     erp_warehouse_region: "",
+    erp_warehouse_address: "",
     supplier_name: "",
     order_amount: null,
+    first_leg_fee_amount: null,
+    domestic_sea_fee: null,
     payment_status: "",
     remark: ""
   };
@@ -1897,21 +2054,8 @@ function createDefaultErpForm() {
   };
 }
 
-function normalizeSkuKeyPart(value) {
-  return String(value || "").trim().replace(/\s+/g, " ");
-}
-
-function buildSkuKey(productCode, color = "") {
-  const normalizedProductCode = normalizeSkuKeyPart(productCode);
-  const normalizedColor = normalizeSkuKeyPart(color);
-  if (!normalizedProductCode && !normalizedColor) {
-    return "";
-  }
-  return `${normalizedProductCode}::${normalizedColor}`;
-}
-
-function buildInventoryLookupKey(productCode, color, country, warehouseRegion) {
-  return [productCode, color, country, warehouseRegion].map((item) => normalizeSkuKeyPart(item)).join("::");
+function buildInventoryLookupKey(productCode, color, country, warehouseRegion, warehouseAddress) {
+  return [productCode, color, country, warehouseRegion, warehouseAddress].map((item) => normalizeSkuKeyPart(item)).join("::");
 }
 
 const inventoryQtyCache = reactive({});
@@ -1944,10 +2088,11 @@ async function refreshOrderItemInventory(item) {
     item.product_code,
     item.color,
     form.country,
-    form.erp_warehouse_region
+    form.erp_warehouse_region,
+    form.erp_warehouse_address
   );
 
-  if (!item.product_code || !item.color || !form.country) {
+  if (!item.product_code || !item.color || !form.country || !form.erp_warehouse_region || !form.erp_warehouse_address) {
     resetOrderItemInventory(item);
     return;
   }
@@ -1968,7 +2113,8 @@ async function refreshOrderItemInventory(item) {
       product_code: item.product_code,
       color: item.color,
       country: form.country,
-      warehouse_region: form.erp_warehouse_region || undefined
+      warehouse_region: form.erp_warehouse_region || undefined,
+      external_warehouse_name: form.erp_warehouse_address || undefined
     });
     if (currentRequestId !== item.inventory_request_id) {
       return;
@@ -2027,19 +2173,19 @@ function clearAllOrderItemProductSelections() {
 }
 
 function syncCountryWarehousePath() {
-  if (form.country && form.erp_warehouse_region) {
-    selectedCountryWarehousePath.value = [form.country, form.erp_warehouse_region];
-    return;
-  }
-  selectedCountryWarehousePath.value = [];
+  const nextPath = [form.country, form.erp_warehouse_region, form.erp_warehouse_address]
+    .map((item) => String(item || "").trim())
+    .filter(Boolean);
+  selectedCountryWarehousePath.value = nextPath;
 }
 
 async function fetchAvailableProductOptions() {
   const country = String(form.country || "").trim();
   const warehouseRegion = String(form.erp_warehouse_region || "").trim();
+  const warehouseAddress = String(form.erp_warehouse_address || "").trim();
   const currentRequestToken = ++productOptionsRequestToken;
 
-  if (!country || !warehouseRegion) {
+  if (!country || !warehouseRegion || !warehouseAddress) {
     resetAvailableProductOptions();
     return;
   }
@@ -2048,7 +2194,8 @@ async function fetchAvailableProductOptions() {
   try {
     const response = await getOrderAvailableProducts({
       country,
-      warehouse_region: warehouseRegion
+      warehouse_region: warehouseRegion,
+      warehouse_address: warehouseAddress
     });
     if (currentRequestToken !== productOptionsRequestToken) {
       return;
@@ -2069,11 +2216,12 @@ function handleCountryWarehousePathChange(value) {
   const nextPath = Array.isArray(value) ? value.map((item) => String(item || "").trim()).filter(Boolean) : [];
   form.country = nextPath[0] || "";
   form.erp_warehouse_region = nextPath[1] || "";
+  form.erp_warehouse_address = nextPath[2] || "";
   selectedCountryWarehousePath.value = nextPath;
   resetAvailableProductOptions();
   clearSingleProductSelection();
   clearAllOrderItemProductSelections();
-  if (form.country && form.erp_warehouse_region) {
+  if (form.country && form.erp_warehouse_region && form.erp_warehouse_address) {
     fetchAvailableProductOptions();
   }
   formRef.value?.validateField?.("country").catch?.(() => {});
@@ -2092,7 +2240,7 @@ function resetForm() {
 }
 
 watch(
-  () => [form.country, form.erp_warehouse_region],
+  () => [form.country, form.erp_warehouse_region, form.erp_warehouse_address],
   () => {
     refreshAllOrderItemInventories();
   }
@@ -2102,6 +2250,7 @@ function resetTrackingForm() {
   trackingFormErrors.tracking_no = false;
   trackingForm.factory_ship_date = "";
   trackingForm.shipping_company = "";
+  trackingForm.transit_warehouse_code = "";
   trackingForm.tracking_no = "";
   trackingForm.tracking_status = "待揽收";
   trackingForm.logistics_remark = "";
@@ -2127,6 +2276,7 @@ function resetTrackingDialog() {
   trackingDialog.id = null;
   trackingDialog.tracking_no = "";
   trackingDialog.shipping_company = "";
+  trackingDialog.transit_warehouse_code = "";
   trackingDialog.tracking_status = "待揽收";
   trackingDialog.logistics_remark = "";
   trackingDialog.signed_at = "";
@@ -2165,6 +2315,7 @@ function closeDialog() {
 
 function formatStatus(status) {
   const statusMap = {
+    [WAIT_PURCHASE_CONFIRM_STATUS]: "等待采购确认",
     CREATED: "已下单",
     SCHEDULING: "排产中",
     IN_PRODUCTION: "生产中",
@@ -2174,12 +2325,23 @@ function formatStatus(status) {
     OVERSEAS_SHIPPED: "海外已发货",
     OVERSEAS_ARRIVED: "海外已到仓",
     DOMESTIC_FINISHED: "已完成",
+    VOID_REQUESTED: "作废申请中",
+    VOIDED: "已作废",
     CANCELLED: "已取消"
   };
   return statusMap[status] || status || "-";
 }
+
+function getDisplayOrderStatus(order) {
+  if (order?.current_status === "CREATED" && Number(order?.purchase_confirm_status || 0) === 0) {
+    return WAIT_PURCHASE_CONFIRM_STATUS;
+  }
+  return order?.current_status || "";
+}
+
 function getStatusTagClass(status) {
   const classMap = {
+    [WAIT_PURCHASE_CONFIRM_STATUS]: "status-tag status-tag--waiting-purchase",
     CREATED: "status-tag status-tag--created",
     SCHEDULING: "status-tag status-tag--scheduling",
     IN_PRODUCTION: "status-tag status-tag--production",
@@ -2189,6 +2351,8 @@ function getStatusTagClass(status) {
     OVERSEAS_SHIPPED: "status-tag status-tag--overseas-shipped",
     OVERSEAS_ARRIVED: "status-tag status-tag--overseas-arrived",
     DOMESTIC_FINISHED: "status-tag status-tag--finished",
+    VOID_REQUESTED: "status-tag status-tag--void-requested",
+    VOIDED: "status-tag status-tag--voided",
     CANCELLED: "status-tag status-tag--cancelled"
   };
   return classMap[status] || "status-tag status-tag--default";
@@ -2203,13 +2367,6 @@ function getPaymentStatusTagClass(status) {
     RECONCILED: "payment-tag payment-tag--reconciled"
   };
   return classMap[status] || "payment-tag payment-tag--default";
-}
-
-function formatDateTime(value) {
-  if (!value) {
-    return "-";
-  }
-  return String(value).replace("T", " ").slice(0, 19);
 }
 
 function filterShippingCompanies(keyword) {
@@ -2266,6 +2423,17 @@ function formatShippingCompany(value) {
   return matched?.company_name || value;
 }
 
+function formatTransitWarehouse(value) {
+  if (!value) {
+    return "按订单仓库匹配";
+  }
+  const normalizedValue = String(value);
+  const matched = transitWarehouseOptions.value.find(
+    (item) => item.value === normalizedValue || item.provider_code === normalizedValue
+  );
+  return matched?.label || value;
+}
+
 function getCurrentDateTimeValue() {
   const now = new Date();
   const pad = (value) => String(value).padStart(2, "0");
@@ -2310,6 +2478,7 @@ function formatPaymentStatusValue(value) {
   };
   return paymentStatusMap[value] || value || "-";
 }
+
 function formatChangeLogValue(fieldName, value) {
   if (value === null || value === undefined || value === "") {
     return "-";
@@ -2344,12 +2513,61 @@ function formatChangeLogValue(fieldName, value) {
   return value;
 }
 
+function repairMojibakeText(value) {
+  const text = String(value || "");
+  if (!text || !/[ÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖØÙÚÛÜÝÞßàáâãäåæçèéêëìíîïðñòóôõöøùúûüýþÿ]/.test(text)) {
+    return text;
+  }
+  try {
+    const cp1252Bytes = {
+      "€": 0x80,
+      "‚": 0x82,
+      "ƒ": 0x83,
+      "„": 0x84,
+      "…": 0x85,
+      "†": 0x86,
+      "‡": 0x87,
+      "ˆ": 0x88,
+      "‰": 0x89,
+      "Š": 0x8a,
+      "‹": 0x8b,
+      "Œ": 0x8c,
+      "Ž": 0x8e,
+      "‘": 0x91,
+      "’": 0x92,
+      "“": 0x93,
+      "”": 0x94,
+      "•": 0x95,
+      "–": 0x96,
+      "—": 0x97,
+      "˜": 0x98,
+      "™": 0x99,
+      "š": 0x9a,
+      "›": 0x9b,
+      "œ": 0x9c,
+      "ž": 0x9e,
+      "Ÿ": 0x9f
+    };
+    const bytes = Uint8Array.from(Array.from(text), (char) => {
+      const code = char.charCodeAt(0);
+      return code <= 0xff ? code : cp1252Bytes[char] ?? 0x3f;
+    });
+    const decoded = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+    const decodedChineseCount = (decoded.match(/[\u4e00-\u9fff]/g) || []).length;
+    const originalChineseCount = (text.match(/[\u4e00-\u9fff]/g) || []).length;
+    return decodedChineseCount > originalChineseCount ? decoded : text;
+  } catch {
+    return text;
+  }
+}
+
 function buildStatusLogSummary(item) {
   const actor = item.trigger_by_name || "系统";
   const triggerType = formatTriggerType(item.trigger_type);
   const fromStatus = formatStatus(item.from_status) || "初始状态";
   const toStatus = formatStatus(item.to_status);
-  const remark = item.trigger_remark ? `，说明：${item.trigger_remark}` : "";
+  const triggerRemark = repairMojibakeText(item.trigger_remark);
+  const remark = triggerRemark ? `，说明：${triggerRemark}` : "";
   return `${actor}通过${triggerType}，将订单状态从“${fromStatus}”更新为“${toStatus}”${remark}`;
 }
 function formatTrackingAction(actionType) {
@@ -2387,24 +2605,12 @@ function buildOperatorName() {
 }
 function canEditOrder(row) {
   if (isAdmin.value || isPurchaser.value) {
-    return row.current_status !== "CANCELLED";
+    return !["CANCELLED", "VOIDED"].includes(row.current_status);
   }
   if (!isNormalUser.value) {
     return false;
   }
-  return row.submit_user_id === user?.id && row.purchase_confirm_status === 0 && row.current_status !== "CANCELLED";
-}
-
-function getPublicFileUrl(fileUrl) {
-  if (!fileUrl) {
-    return "";
-  }
-  if (/^https?:\/\//.test(fileUrl)) {
-    return fileUrl;
-  }
-  const apiBase = import.meta.env.VITE_API_BASE_URL || "http://localhost:8000/api/v1";
-  const root = apiBase.replace(/\/api\/v1\/?$/, "");
-  return `${root}${fileUrl}`;
+  return row.submit_user_id === user?.id && row.purchase_confirm_status === 0 && !["CANCELLED", "VOIDED"].includes(row.current_status);
 }
 
 function buildFallbackOrderItem(order) {
@@ -2419,6 +2625,25 @@ function buildFallbackOrderItem(order) {
     order_amount: order.order_amount,
     remark: order.remark
   };
+}
+
+function formatItemUnitPrice(row) {
+  const amt = Number(row?.order_amount);
+  const qty = Number(row?.quantity);
+  if (!amt || !qty || qty <= 0) return "-";
+  return `¥ ${(amt / qty).toFixed(2)}`;
+}
+
+function formatItemAmount(row) {
+  const amt = Number(row?.order_amount);
+  if (!amt) return "-";
+  return `¥ ${amt.toFixed(2)}`;
+}
+
+function recalcOrderTotalFromItems() {
+  if (!detail.value?.order_items?.length) return;
+  const total = detail.value.order_items.reduce((sum, item) => sum + (Number(item.order_amount) || 0), 0);
+  detail.value.order_amount = total > 0 ? total : null;
 }
 
 function getFirstSummaryValue(value) {
@@ -2534,23 +2759,28 @@ function validateBatchOrderItems() {
 }
 
 async function fetchOrderFormOptions() {
-  const response = await getOrderFormOptions();
+  const [response, transitResponse] = await Promise.all([
+    getOrderFormOptions(),
+    getTransitWarehouseConfigs({ page: 1, page_size: 200 }).catch(() => ({ items: [] }))
+  ]);
   formOptions.product_tree = response.product_tree || [];
   formOptions.available_product_tree = [];
   formOptions.warehouse_regions = response.warehouse_regions || [];
   formOptions.local_countries = response.local_countries || [];
   formOptions.shipping_companies = response.shipping_companies || [];
+  formOptions.transit_warehouses = transitResponse.items || [];
   formOptions.suppliers = response.suppliers || [];
 }
 
 async function fetchOrders() {
   loading.value = true;
   try {
+    const isWaitingPurchaseConfirm = query.current_status === WAIT_PURCHASE_CONFIRM_STATUS;
     const response = await getOrderList({
       ...query,
-      current_status: query.current_status || undefined,
+      current_status: isWaitingPurchaseConfirm ? "CREATED" : query.current_status || undefined,
       current_statuses: query.current_statuses || undefined,
-      purchase_confirm_status: query.purchase_confirm_status || undefined,
+      purchase_confirm_status: isWaitingPurchaseConfirm ? "0" : query.purchase_confirm_status || undefined,
       payment_status: query.payment_status || undefined,
       order_start_date: query.order_start_date || undefined,
       order_end_date: query.order_end_date || undefined
@@ -2598,6 +2828,18 @@ watch(
   () => query.current_status,
   () => {
     query.current_statuses = "";
+    if (query.current_status === WAIT_PURCHASE_CONFIRM_STATUS) {
+      query.purchase_confirm_status = "0";
+    }
+  }
+);
+
+watch(
+  () => query.purchase_confirm_status,
+  () => {
+    if (query.current_status === WAIT_PURCHASE_CONFIRM_STATUS && String(query.purchase_confirm_status) !== "0") {
+      query.current_status = "";
+    }
   }
 );
 
@@ -2623,6 +2865,7 @@ async function refreshDetailState(orderId, requestToken = detailRequestToken) {
   detail.value = detailResponse;
   confirmInlineErrors.supplier = false;
   confirmInlineErrors.amount = false;
+    confirmInlineErrors.firstLegFee = false;
   if (canInlineEditCommercialFields.value && detail.value.order_amount == null) {
     detail.value.order_amount = 0;
   }
@@ -2826,6 +3069,8 @@ function openCreateDialog() {
   if (!canManageCommercialFields.value) {
     form.supplier_name = "";
     form.order_amount = null;
+    form.first_leg_fee_amount = null;
+    form.domestic_sea_fee = null;
   }
   dialogVisible.value = true;
 }
@@ -2846,8 +3091,11 @@ async function openEditDialog(row) {
     color: String(editDetail.color || "").split(/\s*\/\s*|\s*,\s*/)[0]?.trim() || "",
     country: editDetail.country,
     erp_warehouse_region: editDetail.erp_warehouse_region,
+    erp_warehouse_address: editDetail.erp_warehouse_address || "",
     supplier_name: editDetail.supplier_name || "",
     order_amount: editDetail.order_amount,
+    first_leg_fee_amount: editDetail.first_leg_fee_amount,
+    domestic_sea_fee: editDetail.domestic_sea_fee ?? null,
     payment_status: editDetail.payment_status || "",
     remark: editDetail.remark || ""
   });
@@ -2873,6 +3121,8 @@ async function openEditDialog(row) {
   if (!canManageCommercialFields.value) {
     form.supplier_name = "";
     form.order_amount = null;
+    form.first_leg_fee_amount = null;
+    form.domestic_sea_fee = null;
   }
   if (!isMultiItemEdit.value) {
     syncSkuSelectionFromForm();
@@ -2953,6 +3203,7 @@ async function submitAction(action) {
   if (!currentDetailId.value) {
     return;
   }
+  let actionRemark = action.code === "CANCEL_ORDER" ? "前台按钮操作" : null;
 
   if (action.code === "CANCEL_ORDER" && (isAdmin.value || isPurchaser.value)) {
     await ElMessageBox.confirm(
@@ -2966,25 +3217,72 @@ async function submitAction(action) {
     );
   }
 
+  if (action.code === "REQUEST_VOID" || action.code === "VOID_ORDER") {
+    const promptResult = await ElMessageBox.prompt(
+      action.code === "REQUEST_VOID" ? "请填写作废原因" : "可填写作废原因",
+      action.label,
+      {
+        confirmButtonText: action.code === "REQUEST_VOID" ? "提交申请" : "确认作废",
+        cancelButtonText: "取消",
+        inputType: "textarea",
+        inputValue: detail.value?.cancel_reason || "",
+        inputPlaceholder: "请输入作废原因",
+        inputValidator: (value) => {
+          if (action.code === "REQUEST_VOID" && !String(value || "").trim()) {
+            return "作废原因不能为空";
+          }
+          return true;
+        }
+      }
+    );
+    actionRemark = String(promptResult.value || "").trim() || null;
+  }
+
   if (action.code === "CONFIRM_PURCHASE") {
     confirmInlineErrors.supplier = false;
     confirmInlineErrors.amount = false;
+    confirmInlineErrors.firstLegFee = false;
+    confirmItemAmountErrors.value = {};
     if (!String(detail.value?.supplier_name || "").trim()) {
       confirmInlineErrors.supplier = true;
       ElMessage.warning("采购确认前请先填写供应商/工厂");
       return;
     }
-    if (detail.value?.order_amount == null || Number(detail.value.order_amount) <= 0) {
-      confirmInlineErrors.amount = true;
-      ElMessage.warning("采购确认前请先填写订单金额");
+
+    // 校验每个商品的金额
+    const items = detail.value?.order_items || [];
+    const emptyItems = [];
+    items.forEach((item, idx) => {
+      if (item.order_amount == null || Number(item.order_amount) <= 0) {
+        confirmItemAmountErrors.value[item.id || idx] = true;
+        emptyItems.push(idx + 1);
+      }
+    });
+    if (emptyItems.length > 0) {
+      ElMessage.warning(`请填写商品明细中第 ${emptyItems.join("、")} 项的产品总金额`);
       return;
     }
-    await updateOrder(currentDetailId.value, {
+
+    // 总额自动汇总
+    recalcOrderTotalFromItems();
+
+    const updatePayload = {
       supplier_name: detail.value.supplier_name,
       order_amount: Number(detail.value.order_amount),
+      first_leg_fee_amount: Number(detail.value.first_leg_fee_amount),
+      items: (detail.value.order_items || []).map((item) => ({
+        product_name: item.product_name,
+        product_code: item.product_code,
+        goods_name: item.goods_name || item.product_name,
+        quantity: item.quantity,
+        color: item.color,
+        order_amount: item.order_amount ?? null,
+        remark: item.remark || null
+      })),
       updated_by: user?.id || 1,
       updated_by_name: buildOperatorName()
-    });
+    };
+    await updateOrder(currentDetailId.value, updatePayload);
     await refreshDetailState(currentDetailId.value);
   }
 
@@ -3018,7 +3316,7 @@ async function submitAction(action) {
     await applyOrderAction(currentDetailId.value, action.code, {
       operator_id: user?.id || 1,
       operator_name: buildOperatorName(),
-      remark: action.code === "CANCEL_ORDER" ? "前台按钮操作" : null
+      remark: actionRemark
     });
     ElMessage.success(`${action.label}成功`);
     await refreshDetailState(currentDetailId.value);
@@ -3051,6 +3349,7 @@ async function submitTracking() {
     await createOrderTrackingNumber(currentDetailId.value, {
       factory_ship_date: trackingForm.factory_ship_date || null,
       shipping_company: trackingForm.shipping_company,
+      transit_warehouse_code: trackingForm.transit_warehouse_code || null,
       tracking_no: trackingForm.tracking_no,
       tracking_status: trackingForm.tracking_status,
       logistics_remark: trackingForm.logistics_remark || null,
@@ -3074,6 +3373,7 @@ function openTrackingEditDialog(row) {
   trackingDialog.id = row.id;
   trackingDialog.tracking_no = row.tracking_no;
   trackingDialog.shipping_company = resolveShippingCompanyCode(row.shipping_company);
+  trackingDialog.transit_warehouse_code = row.transit_warehouse_code ? String(row.transit_warehouse_code) : "";
   trackingDialog.tracking_status = row.tracking_status || "待揽收";
   trackingDialog.logistics_remark = row.logistics_remark || "";
   trackingDialog.signed_at = row.signed_at ? String(row.signed_at).slice(0, 19) : "";
@@ -3091,6 +3391,7 @@ async function submitTrackingEdit() {
   try {
     await updateOrderTrackingNumber(currentDetailId.value, trackingDialog.id, {
       shipping_company: trackingDialog.shipping_company || null,
+      transit_warehouse_code: trackingDialog.transit_warehouse_code || null,
       tracking_status: trackingDialog.tracking_status,
       logistics_remark: trackingDialog.logistics_remark || null,
       signed_at: trackingDialog.signed_at || null,
@@ -3164,15 +3465,24 @@ async function runErpSyncScript() {
   if (!currentDetailId.value) {
     return;
   }
+  if (erpSyncing.value) {
+    return;
+  }
   if (!showTransitErpSyncAction.value) {
     ElMessage.warning("当前 ERP 仓库地区未匹配到物流中转仓模板");
     return;
   }
   erpSyncing.value = true;
+  const syncingOrderId = currentDetailId.value;
+  window.setTimeout(() => {
+    if (erpSyncing.value && currentDetailId.value === syncingOrderId) {
+      fetchTransitDetailLogs(syncingOrderId, detailRequestToken);
+    }
+  }, 500);
   try {
-    await syncOrderErpFields(currentDetailId.value, {});
+    await syncOrderErpFields(syncingOrderId, {});
     ElMessage.success("ERP同步已执行");
-    await refreshDetailState(currentDetailId.value);
+    await refreshDetailState(syncingOrderId);
     await fetchOrders();
   } finally {
     erpSyncing.value = false;
@@ -3207,6 +3517,7 @@ function clearConfirmInlineError(field) {
   }
   if (field === "amount") {
     confirmInlineErrors.amount = false;
+    confirmInlineErrors.firstLegFee = false;
   }
 }
 
@@ -3377,6 +3688,8 @@ function buildOrderPayload() {
   if (!canManageCommercialFields.value) {
     payload.supplier_name = null;
     payload.order_amount = null;
+    payload.first_leg_fee_amount = null;
+    payload.domestic_sea_fee = null;
   }
   return payload;
 }
@@ -3386,7 +3699,10 @@ function buildBatchOrderPayload() {
     order_date: form.order_date,
     country: form.country,
     erp_warehouse_region: form.erp_warehouse_region,
+    erp_warehouse_address: form.erp_warehouse_address,
     supplier_name: canManageCommercialFields.value ? form.supplier_name || null : null,
+    first_leg_fee_amount: canManageCommercialFields.value ? form.first_leg_fee_amount : null,
+    domestic_sea_fee: canManageCommercialFields.value ? form.domestic_sea_fee : null,
     remark: form.remark || null,
     submit_user_id: user?.id || 1,
     submit_user_name: buildOperatorName(),
@@ -3402,6 +3718,96 @@ function buildBatchOrderPayload() {
       remark: item.remark || null
     }))
   };
+}
+
+function getOrderImportWarehouseParams() {
+  return {
+    country: form.country,
+    erp_warehouse_region: form.erp_warehouse_region,
+    erp_warehouse_address: form.erp_warehouse_address
+  };
+}
+
+async function handleDownloadOrderImportTemplate() {
+  if (!canUseOrderImport.value) {
+    ElMessage.warning("请先选择国家、ERP仓区和仓库地址");
+    return;
+  }
+
+  orderImportDownloading.value = true;
+  try {
+    const blob = await downloadOrderImportTemplate(getOrderImportWarehouseParams());
+    downloadBlob(blob, "order-import-template.xlsx");
+    ElMessage.success("模板下载成功");
+  } finally {
+    orderImportDownloading.value = false;
+  }
+}
+
+function buildOrderItemFromImportItem(item) {
+  return {
+    product_name: item.product_name,
+    productKeyword: "",
+    selectedSkuKey: buildSkuKey(item.product_code, item.color),
+    product_code: item.product_code,
+    goods_name: item.goods_name || item.product_name,
+    color: item.color,
+    quantity: Number(item.quantity || 1),
+    order_amount: canManageCommercialFields.value ? item.order_amount : null,
+    remark: item.remark || "",
+    inventory_qty: null,
+    inventory_loading: false,
+    inventory_request_id: 0
+  };
+}
+
+async function handleOrderImportChange(uploadFile) {
+  const raw = uploadFile.raw;
+  if (!raw) {
+    return;
+  }
+  if (!canUseOrderImport.value) {
+    ElMessage.warning("请先选择国家、ERP仓区和仓库地址");
+    orderImportUploadRef.value?.clearFiles?.();
+    return;
+  }
+
+  orderImportUploading.value = true;
+  try {
+    const response = await importOrderItems(raw, getOrderImportWarehouseParams());
+    const parsedItems = response.items || [];
+    const errors = response.errors || [];
+
+    if (!parsedItems.length) {
+      const firstError = errors[0]?.message ? `：第 ${errors[0].row_no} 行 ${errors[0].message}` : "";
+      ElMessage.warning(`没有可导入的商品明细${firstError}`);
+      return;
+    }
+
+    if (errors.length) {
+      const preview = errors
+        .slice(0, 5)
+        .map((item) => `第 ${item.row_no} 行：${item.message}`)
+        .join("\n");
+      await ElMessageBox.confirm(
+        `检测到 ${errors.length} 行错误，将只导入 ${parsedItems.length} 行有效商品。\n\n${preview}${errors.length > 5 ? "\n..." : ""}\n\n是否继续？`,
+        "导入 Excel",
+        {
+          confirmButtonText: "导入有效行",
+          cancelButtonText: "返回检查",
+          type: "warning"
+        }
+      );
+    }
+
+    await fetchAvailableProductOptions();
+    orderItems.value = parsedItems.map(buildOrderItemFromImportItem);
+    refreshAllOrderItemInventories();
+    ElMessage.success(`已导入 ${parsedItems.length} 条商品明细`);
+  } finally {
+    orderImportUploadRef.value?.clearFiles?.();
+    orderImportUploading.value = false;
+  }
 }
 
 function handleUploadChange(uploadFile) {
@@ -3491,8 +3897,11 @@ async function submitForm() {
             order_date: form.order_date,
             country: form.country,
             erp_warehouse_region: form.erp_warehouse_region,
+            erp_warehouse_address: form.erp_warehouse_address,
             supplier_name: canManageCommercialFields.value ? form.supplier_name || null : null,
             order_amount: canManageCommercialFields.value ? form.order_amount : null,
+            first_leg_fee_amount: canManageCommercialFields.value ? form.first_leg_fee_amount : null,
+            domestic_sea_fee: canManageCommercialFields.value ? form.domestic_sea_fee : null,
             remark: form.remark || null,
             items: orderItems.value.map((item) => ({
               product_name: item.product_name,
@@ -3516,6 +3925,8 @@ async function submitForm() {
       if (!canManageCommercialFields.value) {
         delete updatePayload.supplier_name;
         delete updatePayload.order_amount;
+        delete updatePayload.first_leg_fee_amount;
+        delete updatePayload.domestic_sea_fee;
       }
       const updated = await updateOrder(editingId.value, updatePayload);
       savedOrderId = updated.id;
@@ -3841,6 +4252,18 @@ onMounted(async () => {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+}
+
+.order-import-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.order-import-actions :deep(.el-upload) {
+  display: inline-flex;
 }
 
 .form-tip {
@@ -4256,6 +4679,12 @@ onMounted(async () => {
   --el-tag-text-color: #2f63d7;
 }
 
+.status-tag--waiting-purchase {
+  --el-tag-bg-color: #fff8db;
+  --el-tag-border-color: #f2d36b;
+  --el-tag-text-color: #8a5a00;
+}
+
 .status-tag--scheduling {
   --el-tag-bg-color: #fff4e6;
   --el-tag-border-color: #ffd8a8;
@@ -4302,6 +4731,18 @@ onMounted(async () => {
   --el-tag-bg-color: #e6f7ef;
   --el-tag-border-color: #b7e4ca;
   --el-tag-text-color: #157347;
+}
+
+.status-tag--void-requested {
+  --el-tag-bg-color: #fff7e8;
+  --el-tag-border-color: #ffd79b;
+  --el-tag-text-color: #a15c00;
+}
+
+.status-tag--voided {
+  --el-tag-bg-color: #f4f1f8;
+  --el-tag-border-color: #d6c8ff;
+  --el-tag-text-color: #6840a2;
 }
 
 .status-tag--cancelled {
@@ -4445,8 +4886,10 @@ onMounted(async () => {
 }
 
 :deep(.detail-inline-field-invalid .el-select__wrapper),
-:deep(.detail-inline-field-invalid .el-input__wrapper) {
+:deep(.detail-inline-field-invalid .el-input__wrapper),
+:deep(.item-amount-error .el-input__wrapper) {
   background: #fff7f7;
+  border-color: #E24B4A;
   box-shadow: 0 0 0 1px #e85b5b inset;
 }
 
@@ -4474,6 +4917,7 @@ onMounted(async () => {
 
 .tracking-form {
   display: flex;
+  flex-wrap: wrap;
   gap: 10px;
   width: 100%;
   justify-content: flex-end;
@@ -4500,6 +4944,10 @@ onMounted(async () => {
 
 .tracking-form :deep(.el-select) {
   width: 140px;
+}
+
+.tracking-form :deep(.tracking-form__transit) {
+  width: 180px;
 }
 
 .tracking-card {

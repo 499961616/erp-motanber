@@ -1,35 +1,30 @@
-const TOKEN_KEY = "logistics_token";
-const USER_KEY = "logistics_user";
+/**
+ * 认证工具函数 — Pinia store 的兼容包装层
+ *
+ * 用法：组件中推荐直接使用 useAuthStore()；非组件上下文中使用此模块。
+ */
+import { useAuthStore } from "../stores/auth";
+
+function getStore() {
+  return useAuthStore();
+}
 
 export function getToken() {
-  return localStorage.getItem(TOKEN_KEY) || "";
+  return getStore().token;
 }
 
 export function setAuth(token, user) {
-  localStorage.setItem(TOKEN_KEY, token);
-  localStorage.setItem(USER_KEY, JSON.stringify(user ?? null));
+  getStore().setAuth(token, user);
 }
 
 export function clearAuth() {
-  localStorage.removeItem(TOKEN_KEY);
-  localStorage.removeItem(USER_KEY);
+  getStore().clearAuth();
 }
 
 export function getCurrentUser() {
-  const raw = localStorage.getItem(USER_KEY);
-  if (!raw) {
-    return null;
-  }
-
-  try {
-    return JSON.parse(raw);
-  } catch {
-    return null;
-  }
+  return getStore().user;
 }
 
 export function hasAnyRole(roleCodes = []) {
-  const user = getCurrentUser();
-  const roles = user?.roles || [];
-  return roleCodes.some((roleCode) => roles.includes(roleCode));
+  return getStore().hasAnyRole(roleCodes);
 }

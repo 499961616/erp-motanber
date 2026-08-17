@@ -34,9 +34,19 @@ const routes = [
   },
   {
     path: "/inventory",
+    redirect: "/inventory/total"
+  },
+  {
+    path: "/inventory/total",
     name: "inventory",
     component: InventoryPage,
     meta: { roles: ["admin", "purchaser", "user"] }
+  },
+  {
+    path: "/inventory/mine",
+    name: "my-inventory",
+    component: InventoryPage,
+    meta: { roles: ["user"] }
   },
   {
     path: "/notifications",

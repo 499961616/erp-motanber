@@ -227,8 +227,9 @@ def get_manage_product_catalog(
     _: User = Depends(settings_user),
 ):
     items = list_all_product_catalog_items(db)
+    groups = build_product_catalog_groups(items)
     return ProductCatalogManageListResponse(
-        items=[ProductCatalogManageItem.model_validate(item) for item in build_product_catalog_groups(items)]
+        items=[ProductCatalogManageItem.model_validate(item) for item in groups]
     )
 
 
@@ -270,6 +271,7 @@ async def import_manage_product_catalog(
         raise
     return ProductCatalogImportResponse(
         created_count=result.created_count,
+        updated_count=result.updated_count,
         skipped_count=result.skipped_count,
         total_count=result.total_count,
     )

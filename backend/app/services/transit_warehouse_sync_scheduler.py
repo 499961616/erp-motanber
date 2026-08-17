@@ -1,3 +1,5 @@
+import threading
+
 from apscheduler.executors.pool import ThreadPoolExecutor
 from apscheduler.schedulers.background import BackgroundScheduler
 from sqlalchemy.exc import ProgrammingError
@@ -12,23 +14,26 @@ SYSTEM_OPERATOR_NAME = "系统定时任务"
 
 scheduler = BackgroundScheduler(timezone="Asia/Shanghai", executors={"default": ThreadPoolExecutor(20)}, job_defaults={"coalesce": False, "max_instances": 1})
 _started = False
+_start_lock = threading.Lock()
 
 
 def start_transit_warehouse_sync_scheduler():
     global _started
-    if _started:
-        return
-    scheduler.start()
-    _started = True
+    with _start_lock:
+        if _started:
+            return
+        scheduler.start()
+        _started = True
     refresh_transit_warehouse_sync_jobs()
 
 
 def stop_transit_warehouse_sync_scheduler():
     global _started
-    if not _started:
-        return
-    scheduler.shutdown(wait=False)
-    _started = False
+    with _start_lock:
+        if not _started:
+            return
+        scheduler.shutdown(wait=False)
+        _started = False
 
 
 def refresh_transit_warehouse_sync_jobs():

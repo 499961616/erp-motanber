@@ -136,6 +136,7 @@ def update_shipping_company(
         raise ValueError("SHIPPING_COMPANY_CODE_EXISTS")
 
     old_code = item.company_code
+    old_name = item.company_name
     item.company_name = _normalize_text(payload.company_name)
     item.company_code = company_code
     item.company_type = _normalize_text(payload.company_type)
@@ -267,6 +268,7 @@ def import_shipping_companies(
             continue
 
         old_code = existing.company_code
+        old_name = existing.company_name
         existing.company_name = company_name
         existing.company_type = company_type
         existing.status = 1

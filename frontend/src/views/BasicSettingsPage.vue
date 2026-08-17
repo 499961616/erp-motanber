@@ -123,8 +123,16 @@
                   <div v-else class="product-thumb product-thumb--empty">无图</div>
                 </template>
               </el-table-column>
-              <el-table-column prop="product_name" label="产品名称" min-width="200" />
-              <el-table-column prop="product_code" label="SKU" min-width="190" />
+                            <el-table-column label="产品名称" min-width="200">
+                <template #default="{ row }">
+                  <span class="preserve-whitespace">{{ row.product_name }}</span>
+                </template>
+              </el-table-column>
+              <el-table-column label="SKU" min-width="190">
+                <template #default="{ row }">
+                  <span class="preserve-whitespace">{{ row.product_code }}</span>
+                </template>
+              </el-table-column>
               <el-table-column label="颜色" min-width="240">
                 <template #default="{ row }">
                   <div class="tag-wrap">
@@ -148,7 +156,7 @@
                 </template>
               </el-table-column>
               <el-table-column prop="remark" label="备注" min-width="180" show-overflow-tooltip />
-              <el-table-column label="操作" width="140" fixed="right">
+              <el-table-column label="操作" width="180" fixed="right">
                 <template #default="{ row }">
                   <div class="table-actions">
                     <el-button link type="primary" @click="openProductDialog(row)">编辑</el-button>
@@ -182,7 +190,7 @@
               <li>产品是商品的最小管理单元，每个产品可包含多个 SKU。</li>
               <li>只有状态为“启用”的 SKU 才会在订单和库存业务中生效。</li>
               <li>颜色支持自由录入，建议保持统一命名，便于后续搜索和导出。</li>
-              <li>Excel 导入按四列读取：图片URL、产品名称、SKU、颜色；默认状态为启用，已存在记录会自动跳过。</li>
+              <li>Excel 导入按四列读取：图片URL、产品名称、SKU、颜色；默认状态为启用，已存在记录会自动更新。</li>
             </ol>
           </div>
         </template>
@@ -213,6 +221,51 @@
                 prop="country_value"
                 label="所属国家"
                 min-width="140"
+              />
+              <el-table-column
+                v-if="activeTab === 'warehouse_region'"
+                prop="warehouse_name"
+                label="仓库名称"
+                min-width="160"
+                show-overflow-tooltip
+              />
+              <el-table-column
+                v-if="activeTab === 'warehouse_region'"
+                label="仓库地址"
+                min-width="240"
+                show-overflow-tooltip
+              >
+                <template #default="{ row }">
+                  {{ formatWarehouseAddresses(row.warehouse_address) }}
+                </template>
+              </el-table-column>
+              <el-table-column
+                v-if="activeTab === 'warehouse_region'"
+                prop="receiver_address"
+                label="收件地址"
+                min-width="240"
+                show-overflow-tooltip
+              />
+              <el-table-column
+                v-if="activeTab === 'warehouse_region'"
+                prop="return_address"
+                label="退件地址"
+                min-width="240"
+                show-overflow-tooltip
+              />
+              <el-table-column
+                v-if="activeTab === 'warehouse_region'"
+                prop="erp_name"
+                label="ERP"
+                min-width="140"
+                show-overflow-tooltip
+              />
+              <el-table-column
+                v-if="activeTab === 'warehouse_region'"
+                prop="erp_url"
+                label="ERP 链接"
+                min-width="220"
+                show-overflow-tooltip
               />
               <el-table-column prop="config_value" :label="activeTabMeta.shortLabel" min-width="240" />
               <el-table-column label="状态" width="110">
@@ -265,6 +318,41 @@
                 :value="item.config_value"
               />
             </el-select>
+          </el-form-item>
+          <el-form-item v-if="configDialog.configType === 'warehouse_region'" label="仓库地址">
+            <el-select
+              v-model="configDialog.form.warehouse_address_list"
+              multiple
+              filterable
+              allow-create
+              default-first-option
+              collapse-tags
+              collapse-tags-tooltip
+              class="full-width"
+              placeholder="可输入多个仓库地址，回车确认"
+            >
+              <el-option
+                v-for="item in warehouseAddressOptions"
+                :key="item"
+                :label="item"
+                :value="item"
+              />
+            </el-select>
+          </el-form-item>
+          <el-form-item v-if="configDialog.configType === 'warehouse_region'" label="仓库名称">
+            <el-input v-model.trim="configDialog.form.warehouse_name" placeholder="请输入仓库名称" />
+          </el-form-item>
+          <el-form-item v-if="configDialog.configType === 'warehouse_region'" label="收件地址">
+            <el-input v-model.trim="configDialog.form.receiver_address" type="textarea" :rows="3" placeholder="请输入收件地址" />
+          </el-form-item>
+          <el-form-item v-if="configDialog.configType === 'warehouse_region'" label="退件地址">
+            <el-input v-model.trim="configDialog.form.return_address" type="textarea" :rows="3" placeholder="请输入退件地址" />
+          </el-form-item>
+          <el-form-item v-if="configDialog.configType === 'warehouse_region'" label="ERP">
+            <el-input v-model.trim="configDialog.form.erp_name" placeholder="请输入 ERP 名称" />
+          </el-form-item>
+          <el-form-item v-if="configDialog.configType === 'warehouse_region'" label="ERP 链接">
+            <el-input v-model.trim="configDialog.form.erp_url" placeholder="请输入 ERP 链接" />
           </el-form-item>
           <el-form-item :label="currentConfigTab?.singleLabel || '名称'">
             <el-input v-model.trim="configDialog.form.config_value" />
@@ -353,6 +441,7 @@
           <el-button type="primary" :loading="saving" @click="submitProductDialog">保存</el-button>
         </template>
       </el-dialog>
+
     </div>
   </MainLayout>
 </template>
@@ -387,6 +476,7 @@ import {
   updateSettingConfigOption,
   uploadProductCatalogImage
 } from "../api/settings";
+import { downloadBlob, getPublicFileUrl, parseWarehouseAddresses } from "../utils/common";
 
 const route = useRoute();
 const router = useRouter();
@@ -464,6 +554,7 @@ const configItems = reactive({
 
 const shippingCompanyItems = ref([]);
 const productCatalogItems = ref([]);
+
 const productPagination = reactive({
   page: 1,
   page_size: 50
@@ -656,11 +747,33 @@ function createDefaultConfigForm() {
   return {
     config_value: "",
     country_value: "",
+    warehouse_name: "",
+    warehouse_address: "",
+    warehouse_address_list: [],
+    receiver_address: "",
+    return_address: "",
+    erp_name: "",
+    erp_url: "",
     sort_no: 0,
     status: 1,
     remark: ""
   };
 }
+
+function formatWarehouseAddresses(value) {
+  const items = parseWarehouseAddresses(value);
+  return items.length ? items.join(" / ") : "-";
+}
+
+const warehouseAddressOptions = computed(() =>
+  Array.from(
+    new Set(
+      (configItems.warehouse_region || [])
+        .flatMap((item) => parseWarehouseAddresses(item.warehouse_address))
+        .filter(Boolean)
+    )
+  )
+);
 
 function createDefaultShippingCompanyForm() {
   return {
@@ -683,21 +796,11 @@ function createDefaultProductForm() {
   };
 }
 
-function getPublicFileUrl(fileUrl) {
-  if (!fileUrl) {
-    return "";
-  }
-  if (/^https?:\/\//i.test(fileUrl)) {
-    return fileUrl;
-  }
-  const base = import.meta.env.VITE_FILE_BASE_URL || "http://localhost:8000";
-  return `${base}${fileUrl}`;
-}
-
 function buildCompressedFileName(fileName) {
   const baseName = fileName.replace(/\.[^.]+$/, "") || "product-image";
   return `${baseName}.jpg`;
 }
+
 
 function filteredConfigItems(configType) {
   const keyword = (search[configType] || "").trim().toLowerCase();
@@ -706,7 +809,17 @@ function filteredConfigItems(configType) {
     return items;
   }
   return items.filter((item) => {
-    const haystack = `${item.country_value || ""} ${item.config_value} ${item.remark || ""}`.toLowerCase();
+    const haystack = [
+      item.country_value || "",
+      item.config_value || "",
+      item.warehouse_name || "",
+      item.warehouse_address || "",
+      item.receiver_address || "",
+      item.return_address || "",
+      item.erp_name || "",
+      item.erp_url || "",
+      item.remark || ""
+    ].join(" ").toLowerCase();
     return haystack.includes(keyword);
   });
 }
@@ -739,19 +852,8 @@ function buildProductPayload(source, overrides = {}) {
   };
 }
 
-function downloadBlob(blob, fileName) {
-  const link = document.createElement("a");
-  const objectUrl = URL.createObjectURL(blob);
-  link.href = objectUrl;
-  link.download = fileName;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  URL.revokeObjectURL(objectUrl);
-}
-
 function normalizeSkuText(value) {
-  return String(value || "").trim().replace(/\s+/g, " ");
+  return String(value || "").trim();
 }
 
 async function fetchProductCatalog() {
@@ -760,7 +862,7 @@ async function fetchProductCatalog() {
     const response = await getProductCatalogList();
     productCatalogItems.value = (response.items || []).map((item) => ({
       ...item,
-      product_code: normalizeSkuText(item.product_code)
+      product_code: normalizeSkuText(item.product_code),
     }));
   } finally {
     loading.productCatalog = false;
@@ -795,6 +897,12 @@ function openConfigDialog(configType, row = null) {
   configDialog.form = row
     ? {
         country_value: row.country_value || "",
+        warehouse_name: row.warehouse_name || "",
+        warehouse_address_list: parseWarehouseAddresses(row.warehouse_address),
+        receiver_address: row.receiver_address || "",
+        return_address: row.return_address || "",
+        erp_name: row.erp_name || "",
+        erp_url: row.erp_url || "",
         config_value: row.config_value,
         sort_no: row.sort_no,
         status: row.status,
@@ -864,11 +972,22 @@ async function submitConfigDialog() {
 
   saving.value = true;
   try {
+    const payload = {
+      ...configDialog.form,
+      warehouse_address:
+        configDialog.configType === "warehouse_region"
+          ? (configDialog.form.warehouse_address_list || [])
+              .map((item) => String(item || "").trim())
+              .filter(Boolean)
+              .join("\n")
+          : undefined
+    };
+    delete payload.warehouse_address_list;
     if (configDialog.isEdit && configDialog.itemId) {
-      await updateSettingConfigOption(configDialog.configType, configDialog.itemId, configDialog.form);
+      await updateSettingConfigOption(configDialog.configType, configDialog.itemId, payload);
       ElMessage.success("配置已更新");
     } else {
-      await createSettingConfigOption(configDialog.configType, configDialog.form);
+      await createSettingConfigOption(configDialog.configType, payload);
       ElMessage.success("配置已新增");
     }
     configDialog.visible = false;
@@ -1093,7 +1212,7 @@ async function handleProductCatalogImportChange(uploadFile) {
   try {
     const response = await importProductCatalog(raw);
     ElMessage.success(
-      `导入完成：新增 ${response.created_count} 条，跳过 ${response.skipped_count} 条`
+      `导入完成：新增 ${response.created_count} 条，更新 ${response.updated_count || 0} 条，跳过 ${response.skipped_count} 条`
     );
     await fetchProductCatalog();
   } finally {
@@ -1507,6 +1626,10 @@ onMounted(async () => {
   background: rgba(130, 145, 166, 0.12);
 }
 
+.empty-text {
+  color: #9aa9bf;
+}
+
 .table-actions {
   display: flex;
   align-items: center;
@@ -1539,6 +1662,11 @@ onMounted(async () => {
 
 .full-width {
   width: 100%;
+}
+
+.preserve-whitespace {
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 @media (max-width: 1280px) {

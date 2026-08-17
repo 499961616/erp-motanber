@@ -1,6 +1,7 @@
 from datetime import datetime
+from typing import Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class NotificationItem(BaseModel):
@@ -13,6 +14,9 @@ class NotificationItem(BaseModel):
     receiver_user_id: int | None = None
     receiver_role: str | None = None
     notify_channel: str
+    popup_required: int = 0
+    sender_user_id: int | None = None
+    sender_name: str | None = None
     notify_title: str
     notify_content: str | None = None
     send_status: str
@@ -33,3 +37,13 @@ class NotificationReadResponse(BaseModel):
 
 class NotificationBatchReadResponse(BaseModel):
     updated_count: int
+
+
+class AdminNotificationCreateRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=255)
+    content: str = Field(min_length=1, max_length=2000)
+    target_scope: Literal['OPERATIONS', 'PURCHASER', 'BOTH']
+
+
+class AdminNotificationCreateResponse(BaseModel):
+    created_count: int

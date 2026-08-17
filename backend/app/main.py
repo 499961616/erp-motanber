@@ -31,6 +31,13 @@ app.add_middleware(
 )
 
 
+@app.middleware("http")
+async def add_content_type_options_header(request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
 @app.on_event("startup")
 def on_startup():
     ensure_runtime_schema()

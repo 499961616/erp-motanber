@@ -31,11 +31,13 @@ def list_product_catalog_items_by_inventory(
     *,
     country: str,
     warehouse_region: str,
+    warehouse_address: str | None = None,
 ) -> list[ProductCatalog]:
     normalized_country = str(country or "").strip()
     normalized_warehouse_region = str(warehouse_region or "").strip()
-    if not normalized_country or not normalized_warehouse_region:
-      return []
+    normalized_warehouse_address = str(warehouse_address or "").strip()
+    if not normalized_country or not normalized_warehouse_region or not normalized_warehouse_address:
+        return []
 
     return (
         db.query(ProductCatalog)
@@ -48,6 +50,7 @@ def list_product_catalog_items_by_inventory(
             ProductCatalog.status == 1,
             InventoryStock.country == normalized_country,
             InventoryStock.warehouse_region == normalized_warehouse_region,
+            InventoryStock.external_warehouse_name == normalized_warehouse_address,
         )
         .order_by(
             ProductCatalog.sort_no.asc(),

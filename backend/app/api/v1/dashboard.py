@@ -36,6 +36,11 @@ def get_dashboard_overview_api(
         order_start_at=order_start_at,
         order_end_at=order_end_at,
         submit_user_id=None if user_has_any_role(user, "admin", "purchaser") else user.id,
+        inventory_operator_id=(
+            user.id
+            if user_has_any_role(user, "user") and not user_has_any_role(user, "admin", "purchaser")
+            else None
+        ),
         low_stock_threshold=low_stock_threshold,
         low_stock_page=low_stock_page,
         low_stock_page_size=10,

@@ -8,26 +8,47 @@ from sqlalchemy import and_
 from sqlalchemy.orm import Session
 
 from app.models.config_option import ConfigOption
+from app.models.inventory_stock import InventoryStock
 from app.models.order import Order
 from app.models.product_catalog import ProductCatalog
 from app.schemas.settings import ConfigOptionManagePayload, ProductCatalogManagePayload
 
 
 REFERENCE_BLOCK_MESSAGE = "有订单引用此数据，无法删除，只能修改"
+INVENTORY_REFERENCE_BLOCK_MESSAGE = "有库存引用此产品。"
+
 
 
 @dataclass
 class ProductCatalogImportResult:
     created_count: int = 0
+    updated_count: int = 0
     skipped_count: int = 0
 
     @property
     def total_count(self) -> int:
-        return self.created_count + self.skipped_count
+        return self.created_count + self.updated_count + self.skipped_count
 
 
 def _build_config_key(config_type: str) -> str:
     return f"{config_type}_{uuid4().hex[:12]}"
+
+
+def _normalize_warehouse_address(value: str | None) -> str | None:
+    normalized = str(value or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not normalized:
+        return None
+    items: list[str] = []
+    for part in normalized.split("\n"):
+        current = part.strip()
+        if current and current not in items:
+            items.append(current)
+    return "\n".join(items) if items else None
+
+
+def _normalize_optional_text(value: str | None) -> str | None:
+    normalized = str(value or "").strip()
+    return normalized or None
 
 
 def list_all_config_options(db: Session, config_type: str) -> list[ConfigOption]:
@@ -47,11 +68,18 @@ def create_config_option(
     operator_id: int | None,
 ) -> ConfigOption:
     country_value = payload.country_value.strip() if payload.country_value else None
+    warehouse_address = _normalize_warehouse_address(payload.warehouse_address)
     item = ConfigOption(
         config_type=config_type,
         config_key=_build_config_key(config_type),
         config_value=payload.config_value.strip(),
         country_value=country_value,
+        warehouse_name=_normalize_optional_text(payload.warehouse_name),
+        warehouse_address=warehouse_address,
+        receiver_address=_normalize_warehouse_address(payload.receiver_address),
+        return_address=_normalize_warehouse_address(payload.return_address),
+        erp_name=_normalize_optional_text(payload.erp_name),
+        erp_url=_normalize_optional_text(payload.erp_url),
         sort_no=payload.sort_no,
         status=payload.status,
         remark=payload.remark,
@@ -82,6 +110,12 @@ def update_config_option(
 
     item.config_value = payload.config_value.strip()
     item.country_value = payload.country_value.strip() if payload.country_value else None
+    item.warehouse_name = _normalize_optional_text(payload.warehouse_name)
+    item.warehouse_address = _normalize_warehouse_address(payload.warehouse_address)
+    item.receiver_address = _normalize_warehouse_address(payload.receiver_address)
+    item.return_address = _normalize_warehouse_address(payload.return_address)
+    item.erp_name = _normalize_optional_text(payload.erp_name)
+    item.erp_url = _normalize_optional_text(payload.erp_url)
     item.sort_no = payload.sort_no
     item.status = payload.status
     item.remark = payload.remark
@@ -137,6 +171,10 @@ def _normalize_text(value: str | None) -> str:
     return str(value or "").strip()
 
 
+def _normalize_lookup_text(value: str | None) -> str:
+    return _normalize_text(value).replace(" ", "").lower()
+
+
 def _parse_product_catalog_csv_rows(content: bytes) -> list[tuple[str, str, str, str]]:
     try:
         text = content.decode("utf-8-sig")
@@ -185,16 +223,13 @@ def _strip_product_catalog_header(rows: list[tuple[str, str, str, str]]) -> list
 def _find_product_catalog_duplicate(
     db: Session,
     *,
-    product_name: str,
     product_code: str,
     color: str,
 ) -> ProductCatalog | None:
     return (
         db.query(ProductCatalog)
         .filter(
-            ProductCatalog.product_name == product_name,
             ProductCatalog.product_code == product_code,
-            ProductCatalog.goods_name == product_name,
             ProductCatalog.color == color,
         )
         .first()
@@ -213,6 +248,20 @@ def _product_catalog_has_order_reference(db: Session, item: ProductCatalog) -> b
                 Order.product_name == item.product_name,
                 Order.product_code == item.product_code,
                 Order.color == item.color,
+            )
+        )
+        .first()
+        is not None
+    )
+
+
+def _product_catalog_has_inventory_reference(db: Session, item: ProductCatalog) -> bool:
+    return (
+        db.query(InventoryStock.id)
+        .filter(
+            and_(
+                InventoryStock.product_code == item.product_code,
+                InventoryStock.color == item.color,
             )
         )
         .first()
@@ -280,6 +329,8 @@ def delete_product_catalog_item(db: Session, item_id: int) -> bool:
     item = _find_catalog_item(db, item_id)
     if item is None:
         return False
+    if _product_catalog_has_inventory_reference(db, item):
+        raise ValueError(INVENTORY_REFERENCE_BLOCK_MESSAGE)
     if _product_catalog_has_order_reference(db, item):
         raise ValueError(REFERENCE_BLOCK_MESSAGE)
     db.delete(item)
@@ -316,14 +367,17 @@ def import_product_catalog_items(
 
         existing = _find_product_catalog_duplicate(
             db,
-            product_name=normalized_product_name,
             product_code=normalized_product_code,
             color=normalized_color,
         )
         if existing is not None:
-            result.skipped_count += 1
+            existing.product_name = normalized_product_name
+            existing.product_code = normalized_product_code
+            existing.goods_name = normalized_product_name
+            existing.color = normalized_color
+            existing.image_url = normalized_image_url
+            result.updated_count += 1
             continue
-
         db.add(
             ProductCatalog(
                 product_name=normalized_product_name,
@@ -355,3 +409,5 @@ def build_product_catalog_import_template() -> bytes:
     workbook.save(output)
     workbook.close()
     return output.getvalue()
+
+

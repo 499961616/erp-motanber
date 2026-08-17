@@ -7,6 +7,10 @@ from app.models.user import User
 from app.schemas.user_management import (
     UserChangePasswordPayload,
     UserCreatePayload,
+    UserDataPermissionItem,
+    UserDataPermissionListResponse,
+    UserDataPermissionTreeNode,
+    UserDataPermissionUpdatePayload,
     UserManageItem,
     UserManageListResponse,
     UserResetPasswordPayload,
@@ -15,10 +19,18 @@ from app.schemas.user_management import (
 from app.services.user_service import (
     change_current_user_password,
     create_manage_user,
+    delete_manage_user,
+    get_manage_user,
     get_user_role_codes,
     list_manage_users,
     reset_manage_user_password,
     update_manage_user,
+)
+from app.services.user_data_permission_service import (
+    DataPermissionScope,
+    build_user_data_permission_tree,
+    list_user_data_permissions,
+    replace_user_data_permissions,
 )
 
 
@@ -37,6 +49,17 @@ def _build_user_item(user: User) -> UserManageItem:
         roles=get_user_role_codes(user),
         created_at=user.created_at,
         updated_at=user.updated_at,
+    )
+
+
+def _build_data_permission_item(item) -> UserDataPermissionItem:
+    return UserDataPermissionItem(
+        id=item.id,
+        country=item.country,
+        erp_warehouse_region=item.erp_warehouse_region,
+        erp_warehouse_address=item.erp_warehouse_address,
+        product_code=item.product_code,
+        color=item.color,
     )
 
 
@@ -65,6 +88,53 @@ def create_user(
             detail = "角色无效"
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail) from exc
     return _build_user_item(user)
+
+
+@router.get("/data-permission-tree", response_model=list[UserDataPermissionTreeNode])
+def get_data_permission_tree(
+    db: Session = Depends(get_db),
+    _: User = Depends(admin_user),
+):
+    return build_user_data_permission_tree(db)
+
+
+@router.get("/{user_id}/data-permissions", response_model=UserDataPermissionListResponse)
+def get_user_data_permissions(
+    user_id: int,
+    db: Session = Depends(get_db),
+    _: User = Depends(admin_user),
+):
+    if get_manage_user(db, user_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+    return UserDataPermissionListResponse(
+        items=[_build_data_permission_item(item) for item in list_user_data_permissions(db, user_id)]
+    )
+
+
+@router.put("/{user_id}/data-permissions", response_model=UserDataPermissionListResponse)
+def update_user_data_permissions(
+    user_id: int,
+    payload: UserDataPermissionUpdatePayload,
+    db: Session = Depends(get_db),
+    _: User = Depends(admin_user),
+):
+    if get_manage_user(db, user_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+    items = replace_user_data_permissions(
+        db,
+        user_id=user_id,
+        scopes=[
+            DataPermissionScope(
+                country=item.country,
+                erp_warehouse_region=item.erp_warehouse_region,
+                erp_warehouse_address=item.erp_warehouse_address,
+                product_code=item.product_code,
+                color=item.color,
+            )
+            for item in payload.items
+        ],
+    )
+    return UserDataPermissionListResponse(items=[_build_data_permission_item(item) for item in items])
 
 
 @router.put("/{user_id}", response_model=UserManageItem)
@@ -105,6 +175,27 @@ def reset_user_password(
     if user is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="账号不存在")
     return _build_user_item(user)
+
+
+@router.delete("/{user_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_user(
+    user_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(admin_user),
+):
+    try:
+        deleted = delete_manage_user(db, user_id, current_user_id=current_user.id)
+    except ValueError as exc:
+        detail = "删除账号失败"
+        if str(exc) == "SELF_DELETE":
+            detail = "管理员不能删除自己的账号"
+        elif str(exc) == "LAST_ADMIN_DELETE":
+            detail = "最后一个启用中的管理员账号不能被删除"
+        elif str(exc) == "USER_HAS_ORDERS":
+            detail = "该账号已有订单记录，不能删除，请改为停用账号"
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail) from exc
+    if not deleted:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="账号不存在")
 
 
 @router.put("/me/change-password", response_model=UserManageItem)

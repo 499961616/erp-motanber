@@ -69,6 +69,34 @@ export function createOrderBatch(data) {
   });
 }
 
+export function downloadOrderImportTemplate(params) {
+  return request({
+    url: "/orders/import-template",
+    method: "get",
+    params,
+    responseType: "blob"
+  });
+}
+
+export function importOrderItems(file, data) {
+  const formData = new FormData();
+  formData.append("file", file);
+  Object.entries(data || {}).forEach(([key, value]) => {
+    if (value !== undefined && value !== null) {
+      formData.append(key, String(value));
+    }
+  });
+
+  return request({
+    url: "/orders/import",
+    method: "post",
+    data: formData,
+    headers: {
+      "Content-Type": "multipart/form-data"
+    }
+  });
+}
+
 export function updateOrder(id, data) {
   return request({
     url: `/orders/${id}`,

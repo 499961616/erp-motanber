@@ -1,6 +1,8 @@
 from datetime import date, datetime, timedelta
+from io import BytesIO
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, UploadFile, status
+from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.core.auth import get_current_user, get_user_role_codes, require_roles, user_has_any_role
@@ -18,6 +20,7 @@ from app.schemas.order import (
     OrderCreateRequest,
     OrderDetailResponse,
     OrderErpSyncRequest,
+    OrderImportParseResponse,
     OrderItemResponse,
     OrderListResponse,
     OrderLogsResponse,
@@ -44,11 +47,13 @@ from app.services.file_service import (
 )
 from app.services.order_service import (
     apply_order_action,
+    can_manage_order_payment_status,
     create_order,
     create_orders_batch,
     create_order_tracking_number,
     ensure_local_order_erp_fields,
     find_duplicate_orders,
+    build_order_import_template,
     get_order_by_id,
     get_order_logs,
     get_prefetched_order_items,
@@ -58,11 +63,18 @@ from app.services.order_service import (
     list_order_items,
     list_order_tracking_numbers,
     list_orders,
+    parse_order_import_items,
     sync_order_erp_fields,
     sync_order_erp_via_transit_templates,
     sync_order_tracking_number,
     update_order,
     update_order_tracking_number,
+)
+from app.services.product_catalog_service import list_product_catalog_items_by_inventory
+from app.services.user_data_permission_service import (
+    filter_product_items_for_user,
+    filter_order_items_for_user,
+    user_can_view_order,
 )
 
 
@@ -83,6 +95,7 @@ USER_EDITABLE_FIELDS = {
 USER_HIDDEN_FIELDS = {
     "supplier_name",
     "order_amount",
+    "first_leg_fee_amount",
     "domestic_sea_fee",
     "domestic_land_fee",
     "domestic_fee_unit_price",
@@ -105,6 +118,10 @@ def _is_user(user: User) -> bool:
     return "user" in get_user_role_codes(user)
 
 
+def _normalize_sku_lookup(value) -> str:
+    return str(value or "").strip().replace(" ", "").lower()
+
+
 def _can_view_order(user: User, order) -> bool:
     if _is_admin(user) or _is_purchaser(user):
         return True
@@ -113,9 +130,118 @@ def _can_view_order(user: User, order) -> bool:
 
 def _get_order_for_user_or_404(db: Session, order_id: int, user: User, *, hydrate_items: bool = False):
     order = _get_order_or_404(db, order_id, hydrate_items=hydrate_items)
-    if not _can_view_order(user, order):
+    items = get_prefetched_order_items(order) if hydrate_items else None
+    if not user_can_view_order(db, user, order, items=items):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found")
     return order
+
+
+def _assert_can_access_order_item_payload(
+    db: Session,
+    user: User,
+    *,
+    country: str,
+    erp_warehouse_region: str,
+    erp_warehouse_address: str | None,
+    product_code: str,
+    color: str,
+) -> None:
+    location_products = list_product_catalog_items_by_inventory(
+        db,
+        country=country,
+        warehouse_region=erp_warehouse_region,
+        warehouse_address=erp_warehouse_address,
+    )
+    product_exists_in_location = any(
+        _normalize_sku_lookup(item.product_code) == _normalize_sku_lookup(product_code)
+        and _normalize_sku_lookup(item.color) == _normalize_sku_lookup(color)
+        for item in location_products
+    )
+    if not product_exists_in_location:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="SKU permission denied")
+
+    authorized_products = filter_product_items_for_user(
+        db,
+        user,
+        location_products,
+        country=country,
+        warehouse_region=erp_warehouse_region,
+        warehouse_address=erp_warehouse_address,
+    )
+    can_access = any(
+        _normalize_sku_lookup(item.product_code) == _normalize_sku_lookup(product_code)
+        and _normalize_sku_lookup(item.color) == _normalize_sku_lookup(color)
+        for item in authorized_products
+    )
+    if not can_access:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="SKU permission denied")
+
+
+def _assert_can_access_update_payload(db: Session, user: User, payload: OrderUpdateRequest, order) -> None:
+    update_data = payload.model_dump(exclude_unset=True)
+    country = update_data.get("country", order.country)
+    erp_warehouse_region = update_data.get("erp_warehouse_region", order.erp_warehouse_region)
+    erp_warehouse_address = update_data.get("erp_warehouse_address", order.erp_warehouse_address)
+
+    if "items" in update_data and update_data["items"] is not None:
+        for item in update_data["items"]:
+            _assert_can_access_order_item_payload(
+                db,
+                user,
+                country=country,
+                erp_warehouse_region=erp_warehouse_region,
+                erp_warehouse_address=erp_warehouse_address,
+                product_code=item["product_code"] if isinstance(item, dict) else item.product_code,
+                color=item["color"] if isinstance(item, dict) else item.color,
+            )
+        return
+
+    product_code = update_data.get("product_code", order.product_code)
+    color = update_data.get("color", order.color)
+    if any(
+        field_name in update_data
+        for field_name in (
+            "country",
+            "erp_warehouse_region",
+            "erp_warehouse_address",
+            "product_code",
+            "color",
+        )
+    ):
+        _assert_can_access_order_item_payload(
+            db,
+            user,
+            country=country,
+            erp_warehouse_region=erp_warehouse_region,
+            erp_warehouse_address=erp_warehouse_address,
+            product_code=product_code,
+            color=color,
+        )
+
+
+def _assert_can_access_create_payload(db: Session, user: User, payload: OrderCreateRequest) -> None:
+    _assert_can_access_order_item_payload(
+        db,
+        user,
+        country=payload.country,
+        erp_warehouse_region=payload.erp_warehouse_region,
+        erp_warehouse_address=payload.erp_warehouse_address,
+        product_code=payload.product_code,
+        color=payload.color,
+    )
+
+
+def _assert_can_access_batch_payload(db: Session, user: User, payload: BatchOrderCreateRequest) -> None:
+    for item in payload.items:
+        _assert_can_access_order_item_payload(
+            db,
+            user,
+            country=payload.country,
+            erp_warehouse_region=payload.erp_warehouse_region,
+            erp_warehouse_address=payload.erp_warehouse_address,
+            product_code=item.product_code,
+            color=item.color,
+        )
 
 
 def _assert_can_edit_order(user: User, order):
@@ -125,7 +251,7 @@ def _assert_can_edit_order(user: User, order):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Permission denied")
     if order.purchase_confirm_status != 0:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="采购确认后用户不可修改订单")
-    if order.is_cancelled == 1 or order.current_status == "CANCELLED":
+    if order.is_cancelled == 1 or order.current_status in {"CANCELLED", "VOIDED"}:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="已取消订单不可修改")
 
 
@@ -136,27 +262,22 @@ def _assert_can_manage_tracking(order):
 
 def _can_user_edit_order(user: User, order) -> bool:
     if _is_admin(user) or _is_purchaser(user):
-        return order.current_status != "CANCELLED"
+        return order.current_status not in {"CANCELLED", "VOIDED"}
     return (
         order.submit_user_id == user.id
         and order.purchase_confirm_status == 0
         and order.is_cancelled == 0
-        and order.current_status != "CANCELLED"
+        and order.current_status not in {"CANCELLED", "VOIDED"}
     )
 
 
-def _assert_can_manage_payment(user: User, order):
+def _assert_can_manage_payment(db: Session, user: User, order):
     if not (_is_admin(user) or _is_purchaser(user)):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Permission denied")
     if order.is_cancelled == 1 or order.current_status == "CANCELLED":
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Cancelled orders cannot update payment info")
-    is_cross_border = "跨境" in str(order.erp_warehouse_region or "")
-    can_manage_payment = (
-        (is_cross_border and order.current_status == "ARRIVED_DOMESTIC_WAREHOUSE")
-        or ((not is_cross_border) and order.current_status == "DOMESTIC_FINISHED")
-    )
-    if not can_manage_payment:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Only completed orders can update payment info")
+    if not can_manage_order_payment_status(order):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Only orders after purchase confirmation can update payment info")
 
 
 def _sanitize_order_detail_payload(payload: dict, user: User) -> dict:
@@ -176,6 +297,7 @@ def _normalize_create_payload(payload: OrderCreateRequest, user: User) -> OrderC
     data["submit_user_id"] = user.id
     data["submit_user_name"] = user.real_name or user.username
     data["supplier_name"] = None
+    data["first_leg_fee_amount"] = None
     data["order_amount"] = None
     data["purchase_confirm_status"] = 0
     data["factory_ship_date"] = None
@@ -203,6 +325,7 @@ def _normalize_batch_create_payload(payload: BatchOrderCreateRequest, user: User
     data["submit_user_id"] = user.id
     data["submit_user_name"] = user.real_name or user.username
     data["supplier_name"] = None
+    data["first_leg_fee_amount"] = None
     data["purchase_confirm_status"] = 0
     data["factory_ship_date"] = None
     data["domestic_shipping_status"] = None
@@ -229,10 +352,11 @@ def _normalize_batch_create_payload(payload: BatchOrderCreateRequest, user: User
     return BatchOrderCreateRequest(**data)
 
 
-def _normalize_update_payload(payload: OrderUpdateRequest, user: User, order) -> OrderUpdateRequest:
+def _normalize_update_payload(db: Session, payload: OrderUpdateRequest, user: User, order) -> OrderUpdateRequest:
     update_data = payload.model_dump(exclude_unset=True)
     if "payment_status" in update_data:
-        _assert_can_manage_payment(user, order)
+        _assert_can_manage_payment(db, user, order)
+    _assert_can_access_update_payload(db, user, payload, order)
     if _is_admin(user) or _is_purchaser(user):
         update_data["updated_by"] = user.id
         update_data["updated_by_name"] = user.real_name or user.username
@@ -260,8 +384,18 @@ def _get_order_or_404(db: Session, order_id: int, *, hydrate_items: bool = False
 
 def _get_visible_order_actions(order, user: User):
     items = list_order_actions(order)
-    if _is_admin(user) or _is_purchaser(user):
-        return items
+    if _is_admin(user):
+        return [
+            item
+            for item in items
+            if item.code != "REQUEST_VOID" and order.current_status not in {"CANCELLED", "VOIDED"}
+        ]
+    if _is_purchaser(user):
+        return [
+            item
+            for item in items
+            if item.code != "VOID_ORDER" and order.current_status not in {"CANCELLED", "VOIDED", "VOID_REQUESTED"}
+        ]
     if not _can_user_edit_order(user, order):
         return []
     return [item for item in items if item.code == "CANCEL_ORDER"]
@@ -271,6 +405,7 @@ def _build_order_detail_response(db: Session, order, user: User) -> OrderDetailR
     payload = OrderDetailResponse.model_validate(order).model_dump()
     prefetched_order_items = get_prefetched_order_items(order)
     order_items = prefetched_order_items if prefetched_order_items is not None else list_order_items(db, order.id)
+    order_items = filter_order_items_for_user(db, user, order, order_items)
     attachments = list_order_files(db, order.id)
     payload["matched_transit_template_names"] = list_matching_transit_template_names(
         db,
@@ -344,6 +479,67 @@ def check_duplicate_orders(
     )
 
 
+@router.get("/import-template")
+def download_order_import_template(
+    country: str = Query(..., min_length=1),
+    erp_warehouse_region: str = Query(..., min_length=1),
+    erp_warehouse_address: str = Query(..., min_length=1),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    content = build_order_import_template(
+        db,
+        country=country.strip(),
+        warehouse_region=erp_warehouse_region.strip(),
+        warehouse_address=erp_warehouse_address.strip(),
+        user=user,
+    )
+    headers = {
+        "Content-Disposition": 'attachment; filename="order-import-template.xlsx"',
+    }
+    return StreamingResponse(
+        BytesIO(content),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers=headers,
+    )
+
+
+@router.post("/import", response_model=OrderImportParseResponse)
+async def import_order_items_from_excel(
+    country: str = Form(...),
+    erp_warehouse_region: str = Form(...),
+    erp_warehouse_address: str = Form(...),
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    content = await file.read()
+    try:
+        return parse_order_import_items(
+            db,
+            file_name=file.filename or "",
+            content=content,
+            country=country.strip(),
+            warehouse_region=erp_warehouse_region.strip(),
+            warehouse_address=erp_warehouse_address.strip(),
+            can_manage_amount=_is_admin(user) or _is_purchaser(user),
+            user=user,
+        )
+    except ValueError as exc:
+        error_key = str(exc)
+        if error_key == "UNSUPPORTED_IMPORT_FILE":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Only .xlsx files are supported",
+            ) from exc
+        if error_key == "INVALID_IMPORT_FILE":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="The import file could not be parsed",
+            ) from exc
+        raise
+
+
 @router.get("", response_model=OrderListResponse)
 def get_orders(
     page: int = Query(1, ge=1),
@@ -364,10 +560,6 @@ def get_orders(
     if order_start_date and order_end_date and order_start_date > order_end_date:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="开始日期不能大于结束日期")
 
-    effective_submit_user_id = submit_user_id
-    if not (_is_admin(user) or _is_purchaser(user)):
-        effective_submit_user_id = user.id
-
     items, total = list_orders(
         db=db,
         page=page,
@@ -385,7 +577,8 @@ def get_orders(
             if order_end_date
             else None
         ),
-        submit_user_id=effective_submit_user_id,
+        submit_user_id=submit_user_id if _is_admin(user) else None,
+        visibility_user=user,
     )
     return OrderListResponse(
         items=[OrderSummary.model_validate(_sanitize_order_detail_payload(OrderSummary.model_validate(item).model_dump(), user)) for item in items],
@@ -456,7 +649,15 @@ def apply_order_action_api(
     user: User = Depends(get_current_user),
 ):
     order = _get_order_for_user_or_404(db, order_id, user)
-    if action_code == "CANCEL_ORDER":
+    if action_code == "VOID_ORDER":
+        if not _is_admin(user):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only admin can void orders")
+    elif action_code == "REQUEST_VOID":
+        if not _is_purchaser(user):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only purchaser can request order void")
+        if not (payload.remark or "").strip():
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="请填写作废原因")
+    elif action_code == "CANCEL_ORDER":
         _assert_can_edit_order(user, order)
     elif not (_is_admin(user) or _is_purchaser(user)):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Permission denied")
@@ -469,6 +670,7 @@ def apply_order_action_api(
     try:
         order = apply_order_action(db, order_id, action_code, normalized_payload)
     except ValueError as exc:
+        db.rollback()
         detail = "Invalid order action"
         if str(exc) == "PURCHASE_CONFIRM_REQUIRED":
             detail = "请先完成采购确认，再进入排产或标记现货直发"
@@ -476,8 +678,12 @@ def apply_order_action_api(
             detail = "采购确认前请先填写供应商/工厂"
         elif str(exc) == "ORDER_AMOUNT_REQUIRED":
             detail = "采购确认前请先填写订单金额"
+        elif str(exc) == "FIRST_LEG_FEE_AMOUNT_REQUIRED":
+            detail = "采购确认前请先填写头层费用金额"
         elif str(exc) == "TRACKING_NO_REQUIRED":
             detail = "还未填写物流单号，请先新增物流单号"
+        elif str(exc) == "VOID_REASON_REQUIRED":
+            detail = "请填写作废原因"
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail) from exc
 
     if order is None:
@@ -528,6 +734,10 @@ def create_order_tracking_number_api(
         )
     except ValueError as exc:
         detail = "创建物流单号失败"
+        if str(exc) == "ORDER_CANCELLED_TRACKING_FORBIDDEN":
+            detail = "订单已取消或作废，无法新增物流单号"
+        elif str(exc) == "DUPLICATE_TRACKING_NO":
+            detail = "该物流单号已存在，请勿重复添加"
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail) from exc
     if tracking is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found")
@@ -640,7 +850,7 @@ def upload_order_transfer_screenshot_api(
     user: User = Depends(get_current_user),
 ):
     order = _get_order_for_user_or_404(db, order_id, user)
-    _assert_can_manage_payment(user, order)
+    _assert_can_manage_payment(db, user, order)
 
     if not (file.content_type or "").startswith("image/"):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Only image uploads are supported")
@@ -657,7 +867,7 @@ def delete_order_transfer_screenshot_api(
     user: User = Depends(get_current_user),
 ):
     order = _get_order_for_user_or_404(db, order_id, user)
-    _assert_can_manage_payment(user, order)
+    _assert_can_manage_payment(db, user, order)
 
     attachment = get_order_transfer_screenshot(db, order_id, attachment_id)
     if attachment is None:
@@ -682,7 +892,12 @@ def delete_order_attachment_api(
 
 @router.post("", response_model=OrderDetailResponse, status_code=status.HTTP_201_CREATED)
 def create_order_api(payload: OrderCreateRequest, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    order = create_order(db, _normalize_create_payload(payload, user))
+    _assert_can_access_create_payload(db, user, payload)
+    try:
+        order = create_order(db, _normalize_create_payload(payload, user))
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="创建订单失败") from exc
     return _build_order_detail_response(db, order, user)
 
 
@@ -692,14 +907,28 @@ def create_orders_batch_api(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    order = create_orders_batch(db, _normalize_batch_create_payload(payload, user))
+    _assert_can_access_batch_payload(db, user, payload)
+    try:
+        order = create_orders_batch(db, _normalize_batch_create_payload(payload, user))
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="创建订单失败") from exc
     return BatchOrderCreateResponse(item=_build_order_detail_response(db, order, user))
 
 
 @router.put("/{order_id}", response_model=OrderDetailResponse)
 def update_order_api(order_id: int, payload: OrderUpdateRequest, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     order_record = _get_order_for_user_or_404(db, order_id, user)
-    order = update_order(db, order_id, _normalize_update_payload(payload, user, order_record))
+    try:
+        order = update_order(db, order_id, _normalize_update_payload(db, payload, user, order_record))
+    except ValueError as exc:
+        db.rollback()
+        detail = "更新订单失败"
+        if str(exc) == "INVALID_ORDER_STATUS":
+            detail = "订单状态非法，请选择有效的状态值"
+        elif str(exc) == "INVALID_ORDER_STATUS_TRANSITION":
+            detail = "订单状态流转不合法，禁止越级或非法跳转"
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail) from exc
     if order is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found")
     return _build_order_detail_response(db, order, user)

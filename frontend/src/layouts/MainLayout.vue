@@ -1,4 +1,4 @@
-<template>
+﻿<template>
   <div class="layout-shell" :class="{ 'layout-shell--sidebar-collapsed': sidebarCollapsed }">
     <aside class="sidebar" :class="{ 'sidebar--collapsed': sidebarCollapsed }">
       <div class="sidebar__brand">
@@ -13,22 +13,43 @@
 
       <nav class="sidebar__nav">
         <router-link class="sidebar__link" to="/dashboard">
-          <span class="sidebar__link-icon">监</span>
-          <span>监控面板</span>
+          <span class="sidebar__link-icon">面</span>
+          <span class="sidebar__link-text">监控面板</span>
         </router-link>
         <router-link class="sidebar__link" to="/orders">
-          <span class="sidebar__link-icon">订</span>
-          <span>订单列表</span>
+          <span class="sidebar__link-icon">单</span>
+          <span class="sidebar__link-text">订单列表</span>
         </router-link>
-        <router-link
-          v-if="canViewInventory"
-          class="sidebar__link"
-          :class="{ 'is-current': route.name === 'inventory' }"
-          to="/inventory"
-        >
-          <span class="sidebar__link-icon">库</span>
-          <span>库存管理</span>
-        </router-link>
+        <div v-if="showInventoryMenu" class="sidebar__group">
+          <button
+            class="sidebar__group-title"
+            :class="{ 'is-open': inventoryMenuOpen }"
+            type="button"
+            @click="toggleInventoryMenu"
+          >
+            <span class="sidebar__link-icon">库</span>
+            <span class="sidebar__link-text">库存管理</span>
+            <span class="sidebar__group-arrow" aria-hidden="true"></span>
+          </button>
+          <div v-if="inventoryMenuOpen" class="sidebar__submenu">
+            <router-link
+              v-if="canViewErpInventory"
+              class="sidebar__sublink"
+              :class="{ 'is-current': route.name === 'inventory' }"
+              to="/inventory/total"
+            >
+              <span class="sidebar__link-text">ERP库存管理</span>
+            </router-link>
+            <router-link
+              v-if="canUseInventoryClaims"
+              class="sidebar__sublink"
+              :class="{ 'is-current': route.name === 'my-inventory' }"
+              to="/inventory/mine"
+            >
+              <span class="sidebar__link-text">我的库存管理</span>
+            </router-link>
+          </div>
+        </div>
         <router-link
           v-if="canManageSettings"
           class="sidebar__link"
@@ -36,7 +57,7 @@
           to="/settings/basic"
         >
           <span class="sidebar__link-icon">基</span>
-          <span>产品管理</span>
+          <span class="sidebar__link-text">产品管理</span>
         </router-link>
         <router-link
           v-if="canManageSettings"
@@ -45,15 +66,15 @@
           to="/settings/system"
         >
           <span class="sidebar__link-icon">API</span>
-          <span>系统设置</span>
+          <span class="sidebar__link-text">系统设置</span>
         </router-link>
         <router-link class="sidebar__link" to="/notifications">
           <span class="sidebar__link-icon">信</span>
-          <span>站内消息</span>
+          <span class="sidebar__link-text">站内消息</span>
         </router-link>
         <router-link v-if="isAdmin" class="sidebar__link" to="/settings/users">
           <span class="sidebar__link-icon">账</span>
-          <span>账号管理</span>
+          <span class="sidebar__link-text">账号管理</span>
         </router-link>
       </nav>
 
@@ -153,6 +174,34 @@
       <el-button type="primary" :loading="passwordSaving" @click="submitPasswordDialog">保存</el-button>
     </template>
   </el-dialog>
+
+  <el-dialog
+    v-model="popupVisible"
+    title="系统消息确认"
+    width="560px"
+    :show-close="false"
+    :close-on-click-modal="false"
+    :close-on-press-escape="false"
+  >
+    <div v-if="currentPopupNotification" class="popup-message">
+      <div class="popup-message__head">
+        <el-tag type="warning" effect="light">需确认</el-tag>
+        <strong>{{ currentPopupNotification.notify_title }}</strong>
+      </div>
+      <p class="popup-message__meta">
+        <span>{{ currentPopupNotification.sender_name || '系统' }}</span>
+        <span>{{ formatDateTime(currentPopupNotification.created_at) }}</span>
+      </p>
+      <p class="popup-message__content">
+        {{ currentPopupNotification.notify_content || '暂无内容' }}
+      </p>
+    </div>
+    <template #footer>
+      <el-button type="primary" :loading="popupSaving" @click="acknowledgePopupNotification">
+        {{ popupActionLabel }}
+      </el-button>
+    </template>
+  </el-dialog>
 </template>
 
 <script setup>
@@ -161,20 +210,34 @@ import { useRoute, useRouter } from "vue-router";
 import { ElMessage } from "element-plus";
 import { ArrowDown, Bell } from "@element-plus/icons-vue";
 
-import { getNotifications, NOTIFICATION_CHANGED_EVENT } from "../api/notification";
+import { emitNotificationChanged, getNotifications, getPopupNotifications, markNotificationRead, NOTIFICATION_CHANGED_EVENT } from '../api/notification';
 import { changeCurrentUserPassword } from "../api/user";
-import { clearAuth, getCurrentUser, hasAnyRole } from "../utils/auth";
+import { clearAuth, hasAnyRole } from "../utils/auth";
+import { formatDateTime } from "../utils/common";
+import { useAuthStore } from "../stores/auth";
+import { useNotificationStore } from "../stores/notification";
 
 const route = useRoute();
 const router = useRouter();
-const user = getCurrentUser();
+const authStore = useAuthStore();
+const notificationStore = useNotificationStore();
+const user = computed(() => authStore.user);
 const canViewInventory = hasAnyRole(["admin", "purchaser", "user"]);
+const canViewErpInventory = hasAnyRole(["admin", "purchaser", "user"]);
+const canUseInventoryClaims = hasAnyRole(["user"]);
+const showInventoryMenu = canViewInventory;
 const canManageSettings = hasAnyRole(["admin", "purchaser"]);
 const isAdmin = hasAnyRole(["admin"]);
 const isDashboardRoute = computed(() => route.name === "dashboard");
 const passwordSaving = ref(false);
-const unreadCount = ref(0);
+const unreadCount = computed(() => notificationStore.unreadCount);
+const popupQueue = ref([]);
+const popupVisible = ref(false);
+const popupSaving = ref(false);
+const currentPopupNotification = computed(() => popupQueue.value[0] || null);
+const popupActionLabel = computed(() => (popupQueue.value.length > 1 ? '我已知晓，下一条' : '我已知晓'));
 const sidebarCollapsed = ref(false);
+const inventoryMenuOpen = ref(false);
 
 const passwordDialog = reactive({
   visible: false,
@@ -188,12 +251,19 @@ function toggleSidebar() {
   window.localStorage.setItem("layout-sidebar-collapsed", sidebarCollapsed.value ? "1" : "0");
 }
 
+function toggleInventoryMenu() {
+  inventoryMenuOpen.value = !inventoryMenuOpen.value;
+}
+
 const pageHeading = computed(() => {
   if (route.name === "dashboard") {
     return "业务监控总览";
   }
   if (route.name === "inventory") {
-    return "库存管理";
+    return "ERP库存管理";
+  }
+  if (route.name === "my-inventory") {
+    return "我的库存管理";
   }
   if (route.name === "orders") {
     return "订单列表";
@@ -218,7 +288,10 @@ const breadcrumb = computed(() => {
     return "工作台 / 监控面板";
   }
   if (route.name === "inventory") {
-    return "工作台 / 库存管理";
+    return "工作台 / 库存管理 / ERP库存管理";
+  }
+  if (route.name === "my-inventory") {
+    return "工作台 / 库存管理 / 我的库存管理";
   }
   if (route.name === "basic-settings") {
     return "基础设置 / 产品与业务配置";
@@ -239,18 +312,18 @@ const breadcrumb = computed(() => {
 });
 
 const userInitial = computed(() => {
-  const name = user?.real_name || user?.username || "管理员";
+  const name = user.value?.real_name || user.value?.username || "用户";
   return name.slice(0, 1).toUpperCase();
 });
 
 const userRoleLabel = computed(() => {
-  if (user?.roles?.includes("admin")) {
+  if (user.value?.roles?.includes("admin")) {
     return "系统管理员";
   }
-  if (user?.roles?.includes("purchaser")) {
-    return "采购运营";
+  if (user.value?.roles?.includes("purchaser")) {
+    return "采购";
   }
-  return "业务成员";
+  return "运营";
 });
 
 function handleLogout() {
@@ -301,7 +374,7 @@ async function submitPasswordDialog() {
     return;
   }
 
-  if (!user?.id) {
+  if (!user.value?.id) {
     ElMessage.error("未获取到当前用户信息，请重新登录后再试");
     return;
   }
@@ -319,33 +392,68 @@ async function submitPasswordDialog() {
     passwordSaving.value = false;
   }
 }
-
 async function fetchUnreadCount() {
   try {
     const response = await getNotifications({
       page: 1,
       page_size: 1
     });
-    unreadCount.value = Number(response.unread_total || 0);
+    notificationStore.setUnreadCount(Number(response.unread_total || 0));
   } catch {
-    unreadCount.value = 0;
+    notificationStore.setUnreadCount(0);
+  }
+}
+
+async function fetchPopupNotifications() {
+  try {
+    const response = await getPopupNotifications();
+    popupQueue.value = response.items || [];
+    popupVisible.value = popupQueue.value.length > 0;
+  } catch {
+    popupQueue.value = [];
+    popupVisible.value = false;
+  }
+}
+
+async function syncNotifications() {
+  await Promise.all([fetchUnreadCount(), fetchPopupNotifications()]);
+}
+
+async function acknowledgePopupNotification() {
+  const current = currentPopupNotification.value;
+  if (!current || popupSaving.value) {
+    return;
+  }
+
+  popupSaving.value = true;
+  try {
+    await markNotificationRead(current.id);
+    popupQueue.value = popupQueue.value.filter((item) => item.id !== current.id);
+    popupVisible.value = popupQueue.value.length > 0;
+    emitNotificationChanged();
+  } finally {
+    popupSaving.value = false;
   }
 }
 
 onMounted(() => {
   sidebarCollapsed.value = window.localStorage.getItem("layout-sidebar-collapsed") === "1";
-  fetchUnreadCount();
-  window.addEventListener(NOTIFICATION_CHANGED_EVENT, fetchUnreadCount);
+  inventoryMenuOpen.value = ["inventory", "my-inventory"].includes(route.name);
+  syncNotifications();
+  window.addEventListener(NOTIFICATION_CHANGED_EVENT, syncNotifications);
 });
 
 onBeforeUnmount(() => {
-  window.removeEventListener(NOTIFICATION_CHANGED_EVENT, fetchUnreadCount);
+  window.removeEventListener(NOTIFICATION_CHANGED_EVENT, syncNotifications);
 });
 
 watch(
   () => route.fullPath,
   () => {
-    fetchUnreadCount();
+    if (["inventory", "my-inventory"].includes(route.name)) {
+      inventoryMenuOpen.value = true;
+    }
+    syncNotifications();
   }
 );
 </script>
@@ -430,29 +538,126 @@ watch(
 .sidebar__nav {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 12px;
 }
 
 .sidebar__link {
   display: flex;
   align-items: center;
   gap: 10px;
+  min-width: 0;
   height: 56px;
   padding: 0 14px;
   border-radius: 14px;
   color: rgba(236, 244, 255, 0.9);
   text-decoration: none;
-  transition: all 0.2s ease;
+  transition: background-color 0.2s ease, border-color 0.2s ease, color 0.2s ease, box-shadow 0.2s ease;
   box-sizing: border-box;
 }
 
-.sidebar__link:hover {
+.sidebar__group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.sidebar__group-title {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  width: 100%;
+  height: 52px;
+  padding: 0 12px;
+  border: 1px solid transparent;
+  color: rgba(236, 244, 255, 0.9);
+  font-size: 15px;
+  font-weight: 700;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.03);
+  text-decoration: none;
+  transition: background-color 0.2s ease, border-color 0.2s ease, color 0.2s ease;
+  box-sizing: border-box;
+  cursor: pointer;
+}
+
+.sidebar__group-title .sidebar__link-icon {
+  width: 32px;
+  height: 32px;
+  flex: 0 0 32px;
+  display: inline-grid;
+  place-items: center;
+  border-radius: 10px;
+  background: rgba(83, 151, 255, 0.16);
+  color: #d9e9ff;
+  box-shadow: inset 0 0 0 1px rgba(133, 184, 255, 0.16);
+}
+
+.sidebar__group-arrow {
+  margin-left: auto;
+  width: 8px;
+  height: 8px;
+  border-right: 2px solid rgba(218, 232, 255, 0.7);
+  border-bottom: 2px solid rgba(218, 232, 255, 0.7);
+  transform: rotate(45deg);
+  transition: transform 0.2s ease, border-color 0.2s ease;
+}
+
+.sidebar__group-title.is-open .sidebar__group-arrow {
+  transform: rotate(225deg);
+}
+
+.sidebar__submenu {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 2px 0 0 16px;
+  padding: 4px 0 4px 16px;
+  border-left: 1px solid rgba(162, 190, 230, 0.22);
+}
+
+.sidebar__sublink {
+  min-height: 34px;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  margin-left: 0;
+  padding: 0 12px;
+  border-radius: 10px;
+  color: rgba(236, 244, 255, 0.72);
+  font-size: 13px;
+  font-weight: 600;
+  text-decoration: none;
+  transition: background-color 0.2s ease, color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.sidebar__link-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar__link:hover,
+.sidebar__group-title:hover {
+  background: rgba(255, 255, 255, 0.07);
+  border-color: rgba(157, 196, 255, 0.16);
+  color: #ffffff;
+}
+
+.sidebar__group-title:hover .sidebar__group-arrow {
+  border-color: rgba(255, 255, 255, 0.9);
+}
+
+.sidebar__sublink:hover {
   background: rgba(255, 255, 255, 0.06);
   color: #ffffff;
 }
 
 .sidebar__link.router-link-active,
-.sidebar__link.is-current {
+.sidebar__link.is-current,
+.sidebar__sublink.router-link-active,
+.sidebar__sublink.is-current {
   background: linear-gradient(135deg, #2f83ff, #5ca7ff);
   color: #ffffff;
   box-shadow: 0 18px 28px rgba(47, 131, 255, 0.28);

@@ -62,7 +62,12 @@ export default defineConfig({
   server: {
     host: "0.0.0.0",
     port: 5173,
-    allowedHosts: 'all'  
-
+    watch: { usePolling: true, interval: 1000 },
+    allowedHosts: [
+      "coschi.dstmediagroup.com",
+      "192.168.50.143",
+      "localhost",
+      "127.0.0.1"
+    ]
   }
 });

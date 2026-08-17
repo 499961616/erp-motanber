@@ -715,10 +715,12 @@
           <strong>{{ mappingDrawer.providerName || "-" }}</strong>
           <p>将外部 ERP 仓区名称映射到系统里的 ERP 仓库地区。</p>
         </div>
-        <el-button type="primary" @click="openMappingDialog()">
-          <el-icon><Plus /></el-icon>
-          新增映射
-        </el-button>
+        <div class="toolbar__actions">
+          <el-button type="primary" @click="openMappingDialog()">
+            <el-icon><Plus /></el-icon>
+            新增映射
+          </el-button>
+        </div>
       </div>
 
       <el-table :data="mappingDrawer.items" v-loading="loading.erpMappings" class="drawer-table">
@@ -744,10 +746,10 @@
     </el-drawer>
 
     <el-dialog v-model="mappingDialog.visible" :title="mappingDialog.isEdit ? '编辑仓区映射' : '新增仓区映射'" width="560px">
-      <el-form :model="mappingDialog.form" label-width="120px">
+        <el-form :model="mappingDialog.form" label-width="120px">
         <el-form-item label="外部仓区名称">
-          <el-input v-model.trim="mappingDialog.form.external_warehouse_name" />
-        </el-form-item>
+            <el-input v-model.trim="mappingDialog.form.external_warehouse_name" placeholder="填写单个外部仓区名称" />
+          </el-form-item>
         <el-form-item label="内部ERP仓区">
           <el-select v-model="mappingDialog.form.internal_warehouse_region" class="full-width" filterable>
             <el-option v-for="item in warehouseRegionOptions" :key="item.config_value" :label="item.config_value" :value="item.config_value" />
@@ -800,7 +802,7 @@
 <script setup>
 import { computed, onMounted, reactive, ref, watch } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
-import { Plus, Search, Upload } from "@element-plus/icons-vue";
+import { Download, Plus, Search, Upload } from "@element-plus/icons-vue";
 
 import MainLayout from "../layouts/MainLayout.vue";
 import {
@@ -849,10 +851,13 @@ const MULUPOST_PROVIDER_CODE = "mulupost";
 const MULUPOST_PROVIDER_NAME = "Mulupost";
 const BEST800_PROVIDER_CODE = "best800";
 const BEST800_PROVIDER_NAME = "百世快递";
+const BAOHAN_PROVIDER_CODE = "baohan";
+const BAOHAN_PROVIDER_NAME = "宝涵物流";
 
 const TRANSIT_PROVIDER_OPTIONS = [
   { value: MULUPOST_PROVIDER_CODE, label: MULUPOST_PROVIDER_NAME, provider_name: MULUPOST_PROVIDER_NAME },
-  { value: BEST800_PROVIDER_CODE, label: BEST800_PROVIDER_NAME, provider_name: BEST800_PROVIDER_NAME }
+  { value: BEST800_PROVIDER_CODE, label: BEST800_PROVIDER_NAME, provider_name: BEST800_PROVIDER_NAME },
+  { value: BAOHAN_PROVIDER_CODE, label: BAOHAN_PROVIDER_NAME, provider_name: BAOHAN_PROVIDER_NAME }
 ];
 
 function formatCustomerPreview(value) {

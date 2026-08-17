@@ -159,10 +159,17 @@ async def _ensure_best800_session(
     captcha_password: str,
 ) -> None:
     await page.goto(BEST800_CARGO_URL, wait_until="domcontentloaded")
+    await _wait_for_loading(page)
     await page.wait_for_timeout(2000)
-    if await _needs_login(page):
-        if auth_state_path.exists():
-            auth_state_path.unlink(missing_ok=True)
+    if await _cargo_session_ready(page, timeout_ms=5000):
+        await page.wait_for_timeout(3000)
+        if await _cargo_session_ready(page, timeout_ms=3000):
+            return
+
+    if auth_state_path.exists():
+        auth_state_path.unlink(missing_ok=True)
+
+    for attempt in range(BEST800_MAX_LOGIN_RETRY):
         await _perform_login_verbose(
             page=page,
             context=context,
@@ -172,9 +179,21 @@ async def _ensure_best800_session(
             captcha_account=captcha_account,
             captcha_password=captcha_password,
         )
+        await page.wait_for_timeout(3000)
         await page.goto(BEST800_CARGO_URL, wait_until="domcontentloaded")
         await _wait_for_loading(page)
-        await page.wait_for_timeout(1000)
+        await page.wait_for_timeout(1500)
+        if await _cargo_session_ready(page, timeout_ms=8000):
+            await page.wait_for_timeout(5000)
+            if await _cargo_session_ready(page, timeout_ms=4000):
+                await context.storage_state(path=str(auth_state_path))
+                return
+        if auth_state_path.exists():
+            auth_state_path.unlink(missing_ok=True)
+        if attempt < BEST800_MAX_LOGIN_RETRY - 1:
+            await page.wait_for_timeout(1200)
+    debug_info = await _collect_page_debug_info(page, "best800_login_session_failed.png")
+    raise RuntimeError(f"800Best login did not create a usable cargo session: {debug_info}")
 
 
 async def _needs_login(page: Page) -> bool:
@@ -199,6 +218,43 @@ async def _needs_login(page: Page) -> bool:
         return "login" in page.url.lower()
     except Exception:
         return False
+
+
+def _is_logged_out_feedback(message: str) -> bool:
+    text = _normalize_text(message)
+    return any(
+        token in text
+        for token in (
+            "您还未登录",
+            "请登录之后操作",
+            "未登录",
+            "not logged",
+            "login required",
+        )
+    )
+
+
+async def _cargo_session_ready(page: Page, timeout_ms: int = 6000) -> bool:
+    end_time = asyncio.get_running_loop().time() + timeout_ms / 1000
+    stable_count = 0
+    while asyncio.get_running_loop().time() < end_time:
+        try:
+            if await _needs_login(page):
+                stable_count = 0
+            else:
+                feedback = await _read_login_feedback_verbose(page)
+                if _is_logged_out_feedback(feedback):
+                    stable_count = 0
+                elif await _inventory_page_ready(page):
+                    stable_count += 1
+                    if stable_count >= 3:
+                        return True
+                else:
+                    stable_count = 0
+        except Exception:
+            stable_count = 0
+        await page.wait_for_timeout(800)
+    return False
 
 
 async def _wait_for_login_session_ready(page: Page, timeout_ms: int = 5000) -> bool:
@@ -965,11 +1021,10 @@ async def _goto_inventory(page: Page) -> bool:
             await _wait_for_loading(page, 20000)
             if await _needs_login(page):
                 return False
-            await page.wait_for_selector(
-                "table, .ant-table, tr, [class*='table'], #keywords, textarea#keywords, input[id='keywords']",
-                timeout=20000,
-            )
-            return True
+            if await _cargo_session_ready(page, timeout_ms=10000):
+                await page.wait_for_timeout(5000)
+                if await _cargo_session_ready(page, timeout_ms=4000):
+                    return True
         except Exception:
             try:
                 if await _needs_login(page):

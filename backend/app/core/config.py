@@ -1,3 +1,6 @@
+import warnings
+
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -21,6 +24,20 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore"
     )
+
+    @model_validator(mode="after")
+    def _check_production_secrets(self) -> "Settings":
+        if self.app_env not in {"dev", "development", "test"}:
+            if self.jwt_secret_key == "replace-this-in-production":
+                raise ValueError(
+                    "jwt_secret_key 仍为默认值，生产/预发布环境必须设置安全的密钥"
+                )
+            if self.db_password == "root123456":
+                warnings.warn(
+                    "db_password 仍为默认值，生产/预发布环境建议修改数据库密码",
+                    stacklevel=2,
+                )
+        return self
 
     @property
     def sqlalchemy_database_uri(self) -> str:

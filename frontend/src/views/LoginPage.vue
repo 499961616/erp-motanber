@@ -46,7 +46,7 @@
           </el-form-item>
 
           <div class="remember-row">
-            <el-checkbox v-model="form.remember">记住密码</el-checkbox>
+            <el-checkbox v-model="form.remember">记住账号</el-checkbox>
           </div>
 
           <el-button type="primary" class="submit" :loading="loading" @click="handleLogin">
@@ -109,8 +109,8 @@ function loadRememberedLogin() {
   try {
     const parsed = JSON.parse(remembered);
     form.username = parsed.username || "";
-    form.password = parsed.password || "";
-    form.remember = !!(parsed.username || parsed.password);
+    form.password = "";
+    form.remember = !!parsed.username;
   } catch {
     form.remember = false;
     localStorage.removeItem(REMEMBER_KEY);
@@ -126,8 +126,7 @@ function persistRememberedLogin() {
   localStorage.setItem(
     REMEMBER_KEY,
     JSON.stringify({
-      username: form.username,
-      password: form.password
+      username: form.username
     })
   );
 }
@@ -148,6 +147,13 @@ async function handleLogin() {
     persistRememberedLogin();
     ElMessage.success("登录成功");
     router.push(route.query.redirect || "/dashboard");
+  } catch (error) {
+    if (error?.response?.status === 401) {
+      ElMessage.error("账号或密码错误");
+      return;
+    }
+
+    ElMessage.error(error?.response?.data?.detail || "登录失败，请稍后重试");
   } finally {
     loading.value = false;
   }

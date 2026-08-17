@@ -4,6 +4,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.models.erp_stock_sync_job import ErpStockSyncJob
+from app.models.inventory_claim import InventoryClaim
 from app.models.inventory_stock import InventoryStock
 from app.models.order import Order
 from app.models.product_catalog import ProductCatalog
@@ -27,7 +28,7 @@ from app.schemas.dashboard import (
 DEFAULT_LOW_STOCK_THRESHOLD = 10
 SYNC_WINDOW_HOURS = 24
 ERP_SYNC_ERROR_STATUSES = ("FAILED", "PARTIAL_FAILED")
-IN_PROGRESS_EXCLUDED_STATUSES = ("DOMESTIC_FINISHED", "READY_STOCK_DIRECT", "CANCELLED")
+IN_PROGRESS_EXCLUDED_STATUSES = ("DOMESTIC_FINISHED", "READY_STOCK_DIRECT", "CANCELLED", "VOIDED")
 ORDER_STATUS_LABELS = [
     ("CREATED", "已下单"),
     ("SCHEDULING", "排产中"),
@@ -38,6 +39,8 @@ ORDER_STATUS_LABELS = [
     ("OVERSEAS_SHIPPED", "海外已发货"),
     ("OVERSEAS_ARRIVED", "海外已到仓"),
     ("DOMESTIC_FINISHED", "已完成"),
+    ("VOID_REQUESTED", "作废申请中"),
+    ("VOIDED", "已作废"),
     ("CANCELLED", "已取消"),
 ]
 ERP_STATUS_DEFAULTS = {
@@ -72,6 +75,23 @@ def _duration_seconds(started_at: datetime | None, finished_at: datetime | None)
     return max(int((finished_at - started_at).total_seconds()), 0)
 
 
+def _normalize_transit_log_message(message: str | None, sync_status: str | None) -> str | None:
+    text = str(message or "").strip()
+    if not text:
+        return None
+    if set(text) <= {"?"}:
+        defaults = {
+            "RUNNING": "同步中",
+            "SUCCESS": "同步成功",
+            "NO_MATCH": "未匹配到物流中转仓结果",
+            "SKIPPED": "未执行中转仓同步",
+            "FAILED": "同步失败",
+            "IGNORED": "已忽略",
+        }
+        return defaults.get(sync_status or "", "同步结果未知")
+    return text
+
+
 def _build_product_catalog_subquery(db: Session):
     return (
         db.query(
@@ -89,6 +109,18 @@ def _apply_order_submit_user_filter(query, submit_user_id: int | None):
     return query
 
 
+def _apply_inventory_operator_filter(query, inventory_operator_id: int | None):
+    if inventory_operator_id is not None:
+        query = query.join(
+            InventoryClaim,
+            InventoryClaim.stock_id == InventoryStock.id,
+        ).filter(
+            InventoryClaim.operator_id == inventory_operator_id,
+            InventoryClaim.dashboard_visible == 1,
+        )
+    return query
+
+
 def _build_summary(
     db: Session,
     *,
@@ -96,6 +128,7 @@ def _build_summary(
     sync_window_start: datetime,
     low_stock_threshold: int = DEFAULT_LOW_STOCK_THRESHOLD,
     submit_user_id: int | None = None,
+    inventory_operator_id: int | None = None,
 ) -> DashboardSummary:
     today_order_count = (
         _apply_order_submit_user_filter(
@@ -114,7 +147,10 @@ def _build_summary(
         or 0
     )
     low_stock_count = (
-        db.query(func.count(InventoryStock.id))
+        _apply_inventory_operator_filter(
+            db.query(func.count(InventoryStock.id)),
+            inventory_operator_id,
+        )
         .filter(InventoryStock.current_qty <= low_stock_threshold)
         .scalar()
         or 0
@@ -228,22 +264,29 @@ def _build_inventory_health(
     low_stock_threshold: int = DEFAULT_LOW_STOCK_THRESHOLD,
     low_stock_page: int = 1,
     low_stock_page_size: int = 10,
+    inventory_operator_id: int | None = None,
 ) -> DashboardInventoryHealth:
     total_current_qty, total_in_transit_qty = (
-        db.query(
-            func.coalesce(func.sum(InventoryStock.current_qty), 0),
-            func.coalesce(func.sum(InventoryStock.in_transit_qty), 0),
+        _apply_inventory_operator_filter(
+            db.query(
+                func.coalesce(func.sum(InventoryStock.current_qty), 0),
+                func.coalesce(func.sum(InventoryStock.in_transit_qty), 0),
+            ),
+            inventory_operator_id,
         )
         .one()
     )
 
     product_sq = _build_product_catalog_subquery(db)
     low_stock_query = (
-        db.query(InventoryStock, product_sq.c.product_name)
-        .outerjoin(
-            product_sq,
-            (product_sq.c.product_code == InventoryStock.product_code)
-            & (product_sq.c.color == InventoryStock.color),
+        _apply_inventory_operator_filter(
+            db.query(InventoryStock, product_sq.c.product_name)
+            .outerjoin(
+                product_sq,
+                (product_sq.c.product_code == InventoryStock.product_code)
+                & (product_sq.c.color == InventoryStock.color),
+            ),
+            inventory_operator_id,
         )
         .filter(InventoryStock.current_qty <= low_stock_threshold)
         .order_by(
@@ -362,7 +405,7 @@ def _build_exception_lists(db: Session, *, sync_window_start: datetime) -> Dashb
             started_at=_format_dt(item.started_at),
             finished_at=_format_dt(item.finished_at),
             duration_seconds=_duration_seconds(item.started_at, item.finished_at),
-            message=item.message,
+            message=_normalize_transit_log_message(item.message, item.sync_status),
         )
         for item in transit_rows
     ]
@@ -378,6 +421,7 @@ def get_dashboard_overview(
     order_start_at: datetime | None = None,
     order_end_at: datetime | None = None,
     submit_user_id: int | None = None,
+    inventory_operator_id: int | None = None,
     low_stock_threshold: int = DEFAULT_LOW_STOCK_THRESHOLD,
     low_stock_page: int = 1,
     low_stock_page_size: int = 10,
@@ -392,6 +436,7 @@ def get_dashboard_overview(
             sync_window_start=sync_window_start,
             low_stock_threshold=low_stock_threshold,
             submit_user_id=submit_user_id,
+            inventory_operator_id=inventory_operator_id,
         ),
         payment_status_overview=_build_payment_status_overview(
             db,
@@ -408,6 +453,7 @@ def get_dashboard_overview(
             low_stock_threshold=low_stock_threshold,
             low_stock_page=low_stock_page,
             low_stock_page_size=low_stock_page_size,
+            inventory_operator_id=inventory_operator_id,
         ),
         sync_health=_build_sync_health(db, sync_window_start=sync_window_start),
         exception_lists=_build_exception_lists(db, sync_window_start=sync_window_start),

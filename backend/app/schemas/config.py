@@ -11,6 +11,12 @@ class ConfigOptionItem(BaseModel):
     config_key: str
     config_value: str
     country_value: str | None = None
+    warehouse_name: str | None = None
+    warehouse_address: str | None = None
+    receiver_address: str | None = None
+    return_address: str | None = None
+    erp_name: str | None = None
+    erp_url: str | None = None
     sort_no: int
     status: int | None = None
 
@@ -42,3 +48,4 @@ class OrderFormOptionsResponse(BaseModel):
     shipping_companies: list[ShippingCompanyOptionItem]
     transit_warehouses: list[TransitWarehouseOptionItem]
     suppliers: list[ConfigOptionItem]
+

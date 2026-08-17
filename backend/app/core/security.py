@@ -10,14 +10,20 @@ from app.schemas.auth import TokenPayload
 password_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
 
+def _truncate_password(password: str) -> bytes:
+    # bcrypt 只处理前 72 字节，先按 UTF-8 编码再显式截断，避免超长导致的静默截断/异常。
+    return password.encode("utf-8")[:72]
+
+
 def verify_password(plain_password: str, hashed_password: str) -> bool:
-    if not hashed_password.startswith("$2"):
+    try:
+        return password_context.verify(_truncate_password(plain_password), hashed_password)
+    except Exception:
         return False
-    return password_context.verify(plain_password, hashed_password)
 
 
 def get_password_hash(password: str) -> str:
-    return password_context.hash(password)
+    return password_context.hash(_truncate_password(password))
 
 
 def create_jwt_token(payload: TokenPayload) -> str:

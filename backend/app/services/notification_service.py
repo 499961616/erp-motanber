@@ -20,7 +20,16 @@ STATUS_LABELS = {
     "OVERSEAS_SHIPPED": "海外已发货",
     "OVERSEAS_ARRIVED": "海外已到仓",
     "DOMESTIC_FINISHED": "已完成",
+    "VOID_REQUESTED": "作废申请中",
+    "VOIDED": "已作废",
     "CANCELLED": "已取消",
+}
+
+
+ADMIN_NOTIFICATION_TARGET_ROLES = {
+    'OPERATIONS': {'user'},
+    'PURCHASER': {'purchaser'},
+    'BOTH': {'user', 'purchaser'},
 }
 
 
@@ -131,6 +140,45 @@ def _list_internal_notification_receivers(db: Session, role_codes: set[str]) -> 
     return [user for user in users if get_user_role_codes(user).intersection(role_codes)]
 
 
+def create_admin_notifications(
+    db: Session,
+    *,
+    sender: User,
+    title: str,
+    content: str,
+    target_scope: str,
+) -> int:
+    role_codes = ADMIN_NOTIFICATION_TARGET_ROLES.get(target_scope)
+    if role_codes is None:
+        raise ValueError('INVALID_TARGET_SCOPE')
+
+    receivers = _list_internal_notification_receivers(db, role_codes)
+    sender_name = sender.real_name or sender.username or '\u7cfb\u7edf'
+    created_count = 0
+
+    for receiver in receivers:
+        receiver_roles = sorted(get_user_role_codes(receiver))
+        db.add(
+            NotifyRecord(
+                order_id=None,
+                notify_type='ADMIN_MANUAL_NOTICE',
+                receiver_user_id=receiver.id,
+                receiver_role=','.join(receiver_roles) if receiver_roles else None,
+                notify_channel='INTERNAL',
+                popup_required=1,
+                sender_user_id=sender.id,
+                sender_name=sender_name,
+                notify_title=title,
+                notify_content=content,
+                send_status='SENT',
+                is_read=0,
+            )
+        )
+        created_count += 1
+
+    return created_count
+
+
 def create_captcha_balance_low_notifications(
     db: Session,
     *,
@@ -206,6 +254,22 @@ def list_user_notifications(db: Session, *, user: User, page: int, page_size: in
     return items, total, unread_total
 
 
+def list_popup_pending_notifications(db: Session, *, user: User):
+    query = (
+        db.query(NotifyRecord)
+        .filter(
+            NotifyRecord.notify_channel == 'INTERNAL',
+            NotifyRecord.receiver_user_id == user.id,
+            NotifyRecord.popup_required == 1,
+            NotifyRecord.is_read != 1,
+        )
+        .order_by(NotifyRecord.created_at.asc(), NotifyRecord.id.asc())
+    )
+    items = query.all()
+    total = len(items)
+    return items, total, total
+
+
 def get_user_notification(db: Session, *, user: User, notification_id: int) -> NotifyRecord | None:
     return (
         db.query(NotifyRecord)
@@ -231,12 +295,30 @@ def mark_notification_read(db: Session, *, user: User, notification_id: int) -> 
 
 
 def mark_all_notifications_read(db: Session, *, user: User) -> int:
+    # 与 list_user_notifications 保持一致的去重口径：按订单只取最新一条，
+    # 加上所有非订单通知。这样“全部已读”标记的范围与列表可见/未读数一致。
+    latest_order_notification_ids = (
+        db.query(func.max(NotifyRecord.id).label("id"))
+        .filter(
+            NotifyRecord.notify_channel == "INTERNAL",
+            NotifyRecord.receiver_user_id == user.id,
+            NotifyRecord.order_id.is_not(None),
+        )
+        .group_by(NotifyRecord.order_id)
+        .subquery()
+    )
+
     unread_items = (
         db.query(NotifyRecord)
         .filter(
             NotifyRecord.receiver_user_id == user.id,
             NotifyRecord.notify_channel == "INTERNAL",
             NotifyRecord.is_read != 1,
+            NotifyRecord.popup_required != 1,
+            or_(
+                NotifyRecord.order_id.is_(None),
+                NotifyRecord.id.in_(db.query(latest_order_notification_ids.c.id)),
+            ),
         )
         .all()
     )

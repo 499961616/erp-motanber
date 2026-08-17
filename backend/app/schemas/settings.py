@@ -9,6 +9,12 @@ class ConfigOptionManageItem(BaseModel):
     config_key: str
     config_value: str
     country_value: str | None = None
+    warehouse_name: str | None = None
+    warehouse_address: str | None = None
+    receiver_address: str | None = None
+    return_address: str | None = None
+    erp_name: str | None = None
+    erp_url: str | None = None
     sort_no: int
     status: int
     remark: str | None = None
@@ -24,6 +30,12 @@ class ConfigOptionManageListResponse(BaseModel):
 class ConfigOptionManagePayload(BaseModel):
     config_value: str = Field(..., min_length=1, max_length=255)
     country_value: str | None = Field(default=None, max_length=50)
+    warehouse_name: str | None = Field(default=None, max_length=120)
+    warehouse_address: str | None = Field(default=None, max_length=1000)
+    receiver_address: str | None = Field(default=None, max_length=1000)
+    return_address: str | None = Field(default=None, max_length=1000)
+    erp_name: str | None = Field(default=None, max_length=100)
+    erp_url: str | None = Field(default=None, max_length=500)
     sort_no: int = 0
     status: int = 1
     remark: str | None = Field(default=None, max_length=255)
@@ -60,6 +72,7 @@ class ProductCatalogImageUploadResponse(BaseModel):
 
 class ProductCatalogImportResponse(BaseModel):
     created_count: int
+    updated_count: int
     skipped_count: int
     total_count: int
 
@@ -93,3 +106,4 @@ class ShippingCompanyImportResponse(BaseModel):
     updated_count: int
     skipped_count: int
     total_count: int
+

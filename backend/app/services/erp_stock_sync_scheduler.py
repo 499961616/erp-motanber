@@ -1,3 +1,6 @@
+import threading
+
+from apscheduler.executors.pool import ThreadPoolExecutor
 from apscheduler.schedulers.background import BackgroundScheduler
 from sqlalchemy.exc import ProgrammingError
 
@@ -8,25 +11,32 @@ from app.services.erp_stock_sync_service import execute_erp_stock_sync, list_ena
 ERP_SYNC_JOB_PREFIX = "erp-stock-sync:"
 SYSTEM_OPERATOR_NAME = "系统定时任务"
 
-scheduler = BackgroundScheduler(timezone="Asia/Shanghai")
+scheduler = BackgroundScheduler(
+    timezone="Asia/Shanghai",
+    executors={"default": ThreadPoolExecutor(20)},
+    job_defaults={"coalesce": True, "max_instances": 1},
+)
 _started = False
+_start_lock = threading.Lock()
 
 
 def start_erp_stock_sync_scheduler():
     global _started
-    if _started:
-        return
-    scheduler.start()
-    _started = True
+    with _start_lock:
+        if _started:
+            return
+        scheduler.start()
+        _started = True
     refresh_erp_stock_sync_jobs()
 
 
 def stop_erp_stock_sync_scheduler():
     global _started
-    if not _started:
-        return
-    scheduler.shutdown(wait=False)
-    _started = False
+    with _start_lock:
+        if not _started:
+            return
+        scheduler.shutdown(wait=False)
+        _started = False
 
 
 def refresh_erp_stock_sync_jobs():
@@ -56,6 +66,9 @@ def refresh_erp_stock_sync_jobs():
             id=f"{ERP_SYNC_JOB_PREFIX}{config.id}",
             replace_existing=True,
             args=[config.id],
+            coalesce=True,
+            max_instances=1,
+            misfire_grace_time=300,
         )
 
 

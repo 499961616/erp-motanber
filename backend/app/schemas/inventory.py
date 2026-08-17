@@ -7,6 +7,13 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 InventoryChangeType = Literal["INITIAL", "IN", "OUT", "ADJUST"]
 
 
+class InventoryClaimUserItem(BaseModel):
+    operator_id: int
+    operator_name: str | None = None
+    dashboard_visible: int = 1
+    claimed_at: datetime | None = None
+
+
 class InventoryStockItem(BaseModel):
     id: int
     product_name: str
@@ -14,8 +21,15 @@ class InventoryStockItem(BaseModel):
     color: str
     country: str
     warehouse_region: str
+    external_warehouse_name: str
     current_qty: int
     in_transit_qty: int
+    claimed_by_id: int | None = None
+    claimed_by_name: str | None = None
+    claimed_at: datetime | None = None
+    claimed_users: list["InventoryClaimUserItem"] = Field(default_factory=list)
+    is_claimed_by_current_user: bool = False
+    dashboard_visible: int = 1
     remark: str | None = None
     created_at: datetime
     updated_at: datetime
@@ -33,6 +47,7 @@ class InventoryStockCreateRequest(BaseModel):
     color: str = Field(..., min_length=1, max_length=50)
     country: str = Field(..., min_length=1, max_length=50)
     warehouse_region: str = Field(..., min_length=1, max_length=100)
+    external_warehouse_name: str | None = Field(default=None, max_length=120)
     initial_qty: int = Field(default=0, ge=0)
     initial_in_transit_qty: int = Field(default=0, ge=0)
     remark: str | None = Field(default=None, max_length=255)
@@ -43,6 +58,7 @@ class InventoryStockUpdateRequest(BaseModel):
     color: str = Field(..., min_length=1, max_length=50)
     country: str = Field(..., min_length=1, max_length=50)
     warehouse_region: str = Field(..., min_length=1, max_length=100)
+    external_warehouse_name: str | None = Field(default=None, max_length=120)
     remark: str | None = Field(default=None, max_length=255)
 
 
@@ -67,6 +83,7 @@ class InventoryTransactionItem(BaseModel):
     stock_id: int
     country: str
     warehouse_region: str
+    external_warehouse_name: str
     product_code: str
     color: str
     change_type: InventoryChangeType
@@ -81,6 +98,24 @@ class InventoryTransactionItem(BaseModel):
 
 class InventoryTransactionListResponse(BaseModel):
     items: list[InventoryTransactionItem]
+
+
+class InventoryBatchClaimRequest(BaseModel):
+    stock_ids: list[int] = Field(..., min_length=1)
+
+
+class InventoryBatchClaimResponse(BaseModel):
+    claimed_count: int
+    skipped_count: int
+
+
+class InventoryBatchUnclaimResponse(BaseModel):
+    unclaimed_count: int
+    skipped_count: int
+
+
+class InventoryDashboardVisibilityRequest(BaseModel):
+    dashboard_visible: bool = True
 
 
 class InventoryImportResponse(BaseModel):

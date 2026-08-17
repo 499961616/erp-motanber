@@ -58,6 +58,7 @@
       </section>
 
       <section class="content-grid" :class="{ 'content-grid--ops-hidden': !canViewOpsPages }">
+        <div class="dashboard-column dashboard-column--left">
         <el-card shadow="never" class="panel-card order-panel">
           <template #header>
             <div class="panel-head">
@@ -157,40 +158,6 @@
               </div>
             </div>
           </template>
-        </el-card>
-
-        <el-card v-if="canViewOpsPages" shadow="never" class="panel-card payment-panel">
-          <template #header>
-            <div class="panel-head">
-              <div>
-                <strong>付款状态总览</strong>
-                <p>快速查看订单付款进度，聚焦未付款与部分付款订单。</p>
-              </div>
-              <el-button link type="primary" @click="goToOrdersByPaymentStatus()">
-                查看全部订单
-                <el-icon><ArrowRight /></el-icon>
-              </el-button>
-            </div>
-          </template>
-
-          <el-skeleton v-if="dashboardLoading && !hasDashboardData" :rows="4" animated />
-          <el-empty v-else-if="!paymentStatusPanels.length" description="暂无付款状态数据" />
-          <div v-else class="payment-overview">
-            <article
-              v-for="item in paymentStatusPanels"
-              :key="item.status"
-              class="payment-card"
-              :class="item.tone"
-              @click="goToOrdersByPaymentStatus(item.status)"
-            >
-              <div class="payment-card__head">
-                <span>{{ item.label }}</span>
-                <em>{{ formatPercent(item.percentage) }}</em>
-              </div>
-              <strong>{{ formatNumber(item.count) }}</strong>
-              <p>{{ item.helper }}</p>
-            </article>
-          </div>
         </el-card>
 
         <el-card shadow="never" class="panel-card inventory-panel">
@@ -305,6 +272,42 @@
               </template>
             </div>
           </template>
+        </el-card>
+        </div>
+
+        <div class="dashboard-column dashboard-column--right">
+        <el-card v-if="canViewOpsPages" shadow="never" class="panel-card payment-panel">
+          <template #header>
+            <div class="panel-head">
+              <div>
+                <strong>付款状态总览</strong>
+                <p>快速查看订单付款进度，聚焦未付款与部分付款订单。</p>
+              </div>
+              <el-button link type="primary" @click="goToOrdersByPaymentStatus()">
+                查看全部订单
+                <el-icon><ArrowRight /></el-icon>
+              </el-button>
+            </div>
+          </template>
+
+          <el-skeleton v-if="dashboardLoading && !hasDashboardData" :rows="4" animated />
+          <el-empty v-else-if="!paymentStatusPanels.length" description="暂无付款状态数据" />
+          <div v-else class="payment-overview">
+            <article
+              v-for="item in paymentStatusPanels"
+              :key="item.status"
+              class="payment-card"
+              :class="item.tone"
+              @click="goToOrdersByPaymentStatus(item.status)"
+            >
+              <div class="payment-card__head">
+                <span>{{ item.label }}</span>
+                <em>{{ formatPercent(item.percentage) }}</em>
+              </div>
+              <strong>{{ formatNumber(item.count) }}</strong>
+              <p>{{ item.helper }}</p>
+            </article>
+          </div>
         </el-card>
 
         <el-card v-if="canViewOpsPages" shadow="never" class="panel-card sync-panel">
@@ -431,6 +434,7 @@
             </article>
           </div>
         </el-card>
+        </div>
       </section>
       <el-dialog
         v-model="thresholdDialog.visible"
@@ -490,6 +494,7 @@ import {
 } from "../api/notification";
 import MainLayout from "../layouts/MainLayout.vue";
 import { hasAnyRole } from "../utils/auth";
+import { formatDateTime, getPublicFileUrl } from "../utils/common";
 
 const router = useRouter();
 const dashboardLoading = ref(false);
@@ -923,30 +928,11 @@ function formatPercent(value) {
   return `${Number(value || 0).toFixed(2)}%`;
 }
 
-function formatDateTime(value) {
-  if (!value) {
-    return "-";
-  }
-  return String(value).replace("T", " ").slice(0, 19);
-}
-
 function formatClock(value) {
   if (!value) {
     return "--:--";
   }
   return String(value).replace("T", " ").slice(11, 16);
-}
-
-function getPublicFileUrl(fileUrl) {
-  if (!fileUrl) {
-    return "";
-  }
-  if (/^https?:\/\//.test(fileUrl)) {
-    return fileUrl;
-  }
-  const apiBase = import.meta.env.VITE_API_BASE_URL || "http://localhost:8000/api/v1";
-  const root = apiBase.replace(/\/api\/v1\/?$/, "");
-  return `${root}${fileUrl}`;
 }
 
 function getLowStockImageUrl(item) {
@@ -1424,10 +1410,18 @@ onBeforeUnmount(() => {
 }
 
 .content-grid {
+  --dashboard-panel-gap: 18px;
   display: grid;
-  grid-template-columns: minmax(0, 1.06fr) minmax(0, 1fr);
-  gap: 18px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--dashboard-panel-gap);
   align-items: start;
+}
+
+.dashboard-column {
+  display: flex;
+  flex-direction: column;
+  gap: var(--dashboard-panel-gap);
+  min-width: 0;
 }
 
 .order-panel {
@@ -1441,18 +1435,18 @@ onBeforeUnmount(() => {
 }
 
 .inventory-panel {
-  grid-column: 2;
+  grid-column: 1;
   grid-row: 2 / span 2;
 }
 
 .sync-panel {
-  grid-column: 1;
+  grid-column: 2;
   grid-row: 3;
   order: 3;
 }
 
 .notification-panel {
-  grid-column: 1;
+  grid-column: 2;
   grid-row: 2;
   order: 2;
 }
@@ -1630,7 +1624,8 @@ onBeforeUnmount(() => {
   width: 260px;
 }
 
-.order-panel {
+.order-panel,
+.payment-panel {
   min-height: 352px;
 }
 

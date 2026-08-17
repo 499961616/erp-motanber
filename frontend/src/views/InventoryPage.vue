@@ -1,11 +1,11 @@
-<template>
+﻿<template>
   <MainLayout>
     <div class="inventory-page">
       <section class="inventory-hero">
         <div class="inventory-hero__intro card">
           <p class="inventory-hero__eyebrow">Inventory Console</p>
           <h2>库存管理</h2>
-          <p>库存直接按 SKU + 国家 + ERP 仓库地区维护，仓区主数据复用基础设置里的 ERP 仓库地区。</p>
+          <p>库存按 SKU + 国家 + ERP 仓库地区 + 外部仓区维护，认领后进入我的库存管理。</p>
         </div>
         <div class="inventory-hero__stats">
           <article class="card stat-card">
@@ -48,18 +48,40 @@
           </el-select>
           <el-select v-model="stockFilters.country" clearable placeholder="国家" class="toolbar__field">
             <el-option
-              v-for="item in countryOptions"
+              v-for="item in filteredCountryOptions"
               :key="item.id"
               :label="item.config_value"
               :value="item.config_value"
             />
           </el-select>
-          <el-select v-model="stockFilters.warehouse_region" clearable placeholder="ERP 仓库地区" class="toolbar__field">
+          <el-select
+            v-model="stockFilters.warehouse_region"
+            clearable
+            filterable
+            placeholder="ERP 仓库地区"
+            class="toolbar__field"
+            :disabled="!stockFilters.country"
+          >
             <el-option
-              v-for="item in warehouseRegionOptions"
+              v-for="item in filteredWarehouseRegionOptions"
               :key="item.id"
               :label="item.config_value"
               :value="item.config_value"
+            />
+          </el-select>
+          <el-select
+            v-model="stockFilters.external_warehouse_name"
+            clearable
+            filterable
+            class="toolbar__field"
+            placeholder="外部仓区"
+            :disabled="!stockFilters.country || !stockFilters.warehouse_region"
+          >
+            <el-option
+              v-for="item in filteredExternalWarehouseOptions"
+              :key="item"
+              :label="item"
+              :value="item"
             />
           </el-select>
           <el-input-number
@@ -72,6 +94,36 @@
           />
           <div class="toolbar__actions">
             <el-button @click="resetStockFilters">重置</el-button>
+            <el-button
+              v-if="isTotalInventory && canClaimInventory"
+              type="primary"
+              plain
+              :disabled="!claimableSelectedStockRows.length"
+              :loading="loading.batchClaiming"
+              @click="handleBatchClaimStocks"
+            >
+              批量认领
+            </el-button>
+            <el-button
+              v-if="isMineInventory && canClaimInventory"
+              type="warning"
+              plain
+              :disabled="!unclaimableSelectedStockRows.length"
+              :loading="loading.batchUnclaiming"
+              @click="handleBatchUnclaimStocks"
+            >
+              批量取消认领
+            </el-button>
+            <el-button
+              v-if="canManageInventory"
+              type="danger"
+              plain
+              :disabled="!selectedStockRows.length"
+              :loading="loading.batchDeleting"
+              @click="handleBatchDeleteStocks"
+            >
+              批量删除
+            </el-button>
             <el-upload
               v-if="canManageInventory"
               :auto-upload="false"
@@ -98,7 +150,14 @@
           <el-button v-if="canManageInventory" link type="primary" @click="goToWarehouseSettings">去基础设置维护</el-button>
         </div>
 
-        <el-table :data="stockRows" v-loading="loading.stocks" class="inventory-table">
+        <el-table
+          :data="stockRows"
+          v-loading="loading.stocks"
+          class="inventory-table"
+          @selection-change="handleStockSelectionChange"
+          @sort-change="handleStockSortChange"
+        >
+          <el-table-column v-if="canManageInventory || canClaimInventory" type="selection" width="48" align="center" />
           <el-table-column label="产品图片" width="108" align="center">
             <template #default="{ row }">
               <el-popover
@@ -121,20 +180,72 @@
               <span v-else class="inventory-image-placeholder">-</span>
             </template>
           </el-table-column>
-          <el-table-column prop="product_name" label="产品名称" min-width="180" />
-          <el-table-column prop="product_code" label="SKU" min-width="140" />
+          <el-table-column label="产品名称" min-width="180">
+            <template #default="{ row }">
+              <span class="preserve-whitespace">{{ row.product_name }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="SKU" min-width="220">
+            <template #default="{ row }">
+              <span class="preserve-whitespace">{{ row.product_code }}</span>
+            </template>
+          </el-table-column>
           <el-table-column prop="color" label="颜色" min-width="110" />
           <el-table-column prop="country" label="国家" width="120" />
           <el-table-column prop="warehouse_region" label="ERP 仓库地区" min-width="220" />
-          <el-table-column prop="current_qty" label="当前库存" width="110" />
+          <el-table-column prop="external_warehouse_name" label="外部仓区" min-width="180" />
+          <el-table-column
+            prop="current_qty"
+            label="当前库存"
+            width="110"
+            sortable="custom"
+            :sort-orders="['ascending', 'descending']"
+          />
           <el-table-column prop="in_transit_qty" label="在途库存" width="110" />
+          <el-table-column label="负责人" min-width="130">
+            <template #default="{ row }">
+              <span>{{ formatClaimOwner(row) }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column v-if="isMineInventory" label="监控显示" width="118" align="center" fixed="right">
+            <template #default="{ row }">
+              <el-switch
+                :model-value="row.dashboard_visible !== 0"
+                :loading="dashboardVisibilityUpdatingId === row.id"
+                @change="(value) => handleDashboardVisibilityChange(row, value)"
+              />
+            </template>
+          </el-table-column>
           <el-table-column prop="remark" label="备注" min-width="180" show-overflow-tooltip />
           <el-table-column label="更新时间" min-width="170">
             <template #default="{ row }">
               {{ formatDateTime(row.updated_at) }}
             </template>
           </el-table-column>
-          <el-table-column v-if="canManageInventory" label="操作" width="340" fixed="right">
+          <el-table-column v-if="canClaimInventory" label="认领操作" width="150" fixed="right">
+            <template #default="{ row }">
+              <el-button
+                v-if="canClaimStock(row)"
+                link
+                type="primary"
+                :loading="claimingStockId === row.id"
+                @click="handleClaimStock(row)"
+              >
+                认领
+              </el-button>
+              <el-button
+                v-else-if="canUnclaimStock(row)"
+                link
+                type="warning"
+                :loading="unclaimingStockId === row.id"
+                @click="handleUnclaimStock(row)"
+              >
+                取消认领
+              </el-button>
+              <span v-else class="muted-text">-</span>
+            </template>
+          </el-table-column>
+          <el-table-column v-if="canManageInventory" label="操作" width="440" fixed="right">
             <template #default="{ row }">
               <div class="table-actions">
                 <el-button link type="primary" @click="openStockDialog(row)">编辑库存</el-button>
@@ -189,7 +300,7 @@
               placeholder="请选择国家"
             >
               <el-option
-                v-for="item in countryOptions"
+                v-for="item in filteredCountryOptions"
                 :key="item.id"
                 :label="item.config_value"
                 :value="item.config_value"
@@ -202,12 +313,32 @@
               filterable
               class="full-width"
               placeholder="请选择 ERP 仓库地区"
+              :disabled="!stockDialog.form.country"
             >
               <el-option
-                v-for="item in enabledWarehouseRegions"
+                v-for="item in dialogWarehouseRegionOptions"
                 :key="item.id"
                 :label="item.config_value"
                 :value="item.config_value"
+              />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="外部仓区">
+            <el-select
+              v-model="stockDialog.form.external_warehouse_name"
+              filterable
+              allow-create
+              default-first-option
+              clearable
+              class="full-width"
+              :disabled="!stockDialog.form.country || !stockDialog.form.warehouse_region || (stockDialog.isEdit && Boolean(stockDialog.form.external_warehouse_name))"
+              placeholder="手工库存可留空，ERP 同步会自动填入"
+            >
+              <el-option
+                v-for="item in dialogExternalWarehouseOptions"
+                :key="item"
+                :label="item"
+                :value="item"
               />
             </el-select>
           </el-form-item>
@@ -275,11 +406,16 @@
         </template>
       </el-dialog>
 
-      <el-drawer v-model="transactionDrawer.visible" title="库存流水" size="720px">
+      <el-drawer
+        v-model="transactionDrawer.visible"
+        title="库存流水"
+        size="min(980px, 88vw)"
+        class="transaction-drawer"
+      >
         <div class="drawer-head">
           <div>
-            <strong>{{ transactionDrawer.stock.product_name || "-" }}</strong>
-            <p>{{ transactionDrawer.stock.product_code || "-" }} / {{ transactionDrawer.stock.color || "-" }}</p>
+            <strong class="preserve-whitespace">{{ transactionDrawer.stock.product_name || "-" }}</strong>
+            <p class="preserve-whitespace">{{ transactionDrawer.stock.product_code || "-" }} / {{ transactionDrawer.stock.color || "-" }}</p>
           </div>
           <div class="drawer-head__meta">
             <span>{{ transactionDrawer.stock.warehouse_region || "-" }}</span>
@@ -292,12 +428,12 @@
               {{ formatChangeType(row.change_type) }}
             </template>
           </el-table-column>
-          <el-table-column prop="change_qty" label="变动数量" width="110" />
-          <el-table-column prop="before_qty" label="变动前" width="100" />
-          <el-table-column prop="after_qty" label="变动后" width="100" />
-          <el-table-column prop="biz_remark" label="备注" min-width="180" show-overflow-tooltip />
-          <el-table-column prop="operator_name" label="操作人" width="120" />
-          <el-table-column label="时间" min-width="170">
+          <el-table-column prop="change_qty" label="变动数量" width="100" />
+          <el-table-column prop="before_qty" label="变动前" width="90" />
+          <el-table-column prop="after_qty" label="变动后" width="90" />
+          <el-table-column prop="biz_remark" label="备注" min-width="260" show-overflow-tooltip />
+          <el-table-column prop="operator_name" label="操作人" width="110" />
+          <el-table-column label="时间" width="165">
             <template #default="{ row }">
               {{ formatDateTime(row.created_at) }}
             </template>
@@ -315,41 +451,65 @@ import { ElMessage, ElMessageBox } from "element-plus";
 
 import MainLayout from "../layouts/MainLayout.vue";
 import { getOrderFormOptions } from "../api/config";
-import { hasAnyRole } from "../utils/auth";
+import { getCurrentUser, hasAnyRole } from "../utils/auth";
+import { buildSkuKey, downloadBlob, formatDateTime, getPublicFileUrl, normalizeSkuKeyPart, parseWarehouseAddresses } from "../utils/common";
 import {
   adjustInventoryStock,
+  batchClaimInventoryStocks,
+  batchUnclaimInventoryStocks,
+  claimInventoryStock,
   createInventoryStock,
   deleteInventoryStock,
   downloadInventoryImportTemplate,
   getInventoryStocks,
   getInventoryTransactions,
   importInventoryStocks,
+  unclaimInventoryStock,
+  updateInventoryDashboardVisibility,
   updateInventoryStock
 } from "../api/inventory";
 
 const route = useRoute();
 const router = useRouter();
+const currentUser = getCurrentUser();
 const canManageInventory = hasAnyRole(["admin", "purchaser"]);
+const canClaimInventory = hasAnyRole(["user"]);
+const isMineInventory = computed(() => route.name === "my-inventory");
+const isTotalInventory = computed(() => route.name === "inventory");
+const inventoryScope = computed(() => (isMineInventory.value ? "mine" : "all"));
 const loading = reactive({
   stocks: false,
   transactions: false,
   savingStock: false,
   savingAdjust: false,
   importing: false,
-  downloadingTemplate: false
+  downloadingTemplate: false,
+  batchDeleting: false,
+  batchClaiming: false,
+  batchUnclaiming: false
 });
 
 const productTree = ref([]);
 const countryOptions = ref([]);
 const warehouseRegionOptions = ref([]);
 const stockRows = ref([]);
+const selectedStockRows = ref([]);
+const claimableSelectedStockRows = computed(() =>
+  selectedStockRows.value.filter((item) => canClaimStock(item))
+);
+const unclaimableSelectedStockRows = computed(() =>
+  selectedStockRows.value.filter((item) => canUnclaimStock(item))
+);
 
 const stockFilters = reactive({
   keyword: "",
   sku_key: "",
   country: "",
   warehouse_region: "",
-  low_stock_threshold: null
+  external_warehouse_name: "",
+  low_stock_threshold: null,
+  sort_by: "",
+  sort_order: ""
 });
 
 const stockPagination = reactive({
@@ -358,6 +518,9 @@ const stockPagination = reactive({
   total: 0
 });
 const deletingStockId = ref(null);
+const claimingStockId = ref(null);
+const unclaimingStockId = ref(null);
+const dashboardVisibilityUpdatingId = ref(null);
 let stockSearchDebounceTimer = null;
 
 const stockDialog = reactive({
@@ -371,6 +534,7 @@ const stockDialog = reactive({
     color: "",
     country: "",
     warehouse_region: "",
+    external_warehouse_name: "",
     initial_qty: 0,
     initial_in_transit_qty: 0,
     current_qty: 0,
@@ -395,32 +559,105 @@ const transactionDrawer = reactive({
   items: []
 });
 
+
 const activeWarehouseRegionCount = computed(() => warehouseRegionOptions.value.filter((item) => item.status === 1).length);
 const enabledWarehouseRegions = computed(() => warehouseRegionOptions.value.filter((item) => item.status === 1));
+function normalizeOptionValue(value) {
+  return String(value || "").trim();
+}
+
+function buildUniqueTextOptions(values) {
+  return Array.from(new Set(values.map((item) => String(item || "").trim()).filter(Boolean)));
+}
+
+const filteredCountryOptions = computed(() => {
+  const options = countryOptions.value || [];
+  const configuredCountries = new Set(
+    (warehouseRegionOptions.value || [])
+      .filter((item) => item.status === 1)
+      .map((item) => normalizeOptionValue(item.country_value))
+      .filter(Boolean)
+  );
+  if (!configuredCountries.size) {
+    return options;
+  }
+  return options.filter((item) => configuredCountries.has(normalizeOptionValue(item.config_value)));
+});
+
+const filteredWarehouseRegionOptions = computed(() => {
+  const selectedCountry = normalizeOptionValue(stockFilters.country);
+  return enabledWarehouseRegions.value.filter((item) => {
+    if (!selectedCountry) {
+      return false;
+    }
+    return normalizeOptionValue(item.country_value) === selectedCountry;
+  });
+});
+
+const filteredExternalWarehouseOptions = computed(() => {
+  const selectedCountry = normalizeOptionValue(stockFilters.country);
+  const selectedWarehouseRegion = normalizeOptionValue(stockFilters.warehouse_region);
+  if (!selectedCountry || !selectedWarehouseRegion) {
+    return [];
+  }
+  const configuredAddresses = enabledWarehouseRegions.value
+    .filter(
+      (item) =>
+        normalizeOptionValue(item.country_value) === selectedCountry &&
+        normalizeOptionValue(item.config_value) === selectedWarehouseRegion
+    )
+    .flatMap((item) => parseWarehouseAddresses(item.warehouse_address));
+  const inventoryAddresses = (stockRows.value || [])
+    .filter(
+      (item) =>
+        normalizeOptionValue(item.country) === selectedCountry &&
+        normalizeOptionValue(item.warehouse_region) === selectedWarehouseRegion
+    )
+    .map((item) => item.external_warehouse_name);
+  return buildUniqueTextOptions([...configuredAddresses, ...inventoryAddresses]);
+});
+
+const dialogWarehouseRegionOptions = computed(() => {
+  const selectedCountry = normalizeOptionValue(stockDialog.form.country);
+  return enabledWarehouseRegions.value.filter((item) => {
+    if (!selectedCountry) {
+      return false;
+    }
+    return normalizeOptionValue(item.country_value) === selectedCountry;
+  });
+});
+
+const dialogExternalWarehouseOptions = computed(() => {
+  const selectedCountry = normalizeOptionValue(stockDialog.form.country);
+  const selectedWarehouseRegion = normalizeOptionValue(stockDialog.form.warehouse_region);
+  if (!selectedCountry || !selectedWarehouseRegion) {
+    return [];
+  }
+  const configuredAddresses = enabledWarehouseRegions.value
+    .filter(
+      (item) =>
+        normalizeOptionValue(item.country_value) === selectedCountry &&
+        normalizeOptionValue(item.config_value) === selectedWarehouseRegion
+    )
+    .flatMap((item) => parseWarehouseAddresses(item.warehouse_address));
+  const inventoryAddresses = (stockRows.value || [])
+    .filter(
+      (item) =>
+        normalizeOptionValue(item.country) === selectedCountry &&
+        normalizeOptionValue(item.warehouse_region) === selectedWarehouseRegion
+    )
+    .map((item) => item.external_warehouse_name);
+  return buildUniqueTextOptions([...configuredAddresses, ...inventoryAddresses]);
+});
 const inventoryTipText = computed(() =>
   canManageInventory
-    ? "ERP 仓库地区由基础设置统一维护，库存模块只负责使用。"
-    : "普通用户可查看库存；请先选择 SKU / 颜色 和国家后再查询。"
+    ? "库存直接按 SKU + 国家 + ERP 仓库地区维护，仓区主数据复用基础设置里的 ERP 仓库地区。"
+    : isMineInventory.value
+    ? "这里显示你已经认领的库存，字段和总库存管理保持一致。"
+    : "总库存管理展示全部库存，运营可以认领未认领库存。"
 );
 
-const inventoryAccessTipText = computed(() =>
-  canManageInventory
-    ? "ERP 仓库地区由基础设置统一维护，库存模块只负责使用。"
-    : "普通用户可直接查看全部库存，也可以按 SKU、国家和仓库地区筛选。"
-);
-
-function normalizeSkuKeyPart(value) {
-  return String(value || "").trim().replace(/\s+/g, " ");
-}
-
-function buildSkuKey(productCode, color = "") {
-  const normalizedProductCode = normalizeSkuKeyPart(productCode);
-  const normalizedColor = normalizeSkuKeyPart(color);
-  if (!normalizedProductCode && !normalizedColor) {
-    return "";
-  }
-  return `${normalizedProductCode}::${normalizedColor}`;
-}
+const inventoryAccessTipText = computed(() => inventoryTipText.value);
 
 function parseSkuKey(value) {
   const [productCode, color] = String(value || "").split("::");
@@ -465,40 +702,12 @@ const adjustAfterQty = computed(() => {
   return currentQty + changeQty;
 });
 
-function formatDateTime(value) {
-  if (!value) return "-";
-  return String(value).replace("T", " ").slice(0, 19);
-}
-
 function formatChangeType(value) {
   if (value === "INITIAL") return "初始化";
   if (value === "IN") return "入库";
   if (value === "OUT") return "出库";
   if (value === "ADJUST") return "盘点调整";
   return value || "-";
-}
-
-function getPublicFileUrl(fileUrl) {
-  if (!fileUrl) {
-    return "";
-  }
-  if (/^https?:\/\//.test(fileUrl)) {
-    return fileUrl;
-  }
-  const apiBase = import.meta.env.VITE_API_BASE_URL || "http://localhost:8000/api/v1";
-  const root = apiBase.replace(/\/api\/v1\/?$/, "");
-  return `${root}${fileUrl}`;
-}
-
-function downloadBlob(blob, fileName) {
-  const link = document.createElement("a");
-  const objectUrl = URL.createObjectURL(blob);
-  link.href = objectUrl;
-  link.download = fileName;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  URL.revokeObjectURL(objectUrl);
 }
 
 function getStockImageUrl(row) {
@@ -511,6 +720,32 @@ function getStockImageUrl(row) {
   return matchedProduct?.image_url ? getPublicFileUrl(matchedProduct.image_url) : "";
 }
 
+function isClaimedByCurrentUser(row) {
+  if (typeof row?.is_claimed_by_current_user === "boolean") {
+    return row.is_claimed_by_current_user;
+  }
+  return (row?.claimed_users || []).some((item) => Number(item.operator_id) === Number(currentUser?.id));
+}
+
+function canClaimStock(row) {
+  return canClaimInventory && isTotalInventory.value && row?.id && !isClaimedByCurrentUser(row);
+}
+
+function canUnclaimStock(row) {
+  return row?.id && isClaimedByCurrentUser(row);
+}
+
+function formatClaimOwner(row) {
+  const users = row?.claimed_users || [];
+  if (users.length) {
+    return users.map((item) => item.operator_name || `用户 ${item.operator_id}`).join("、");
+  }
+  if (!row?.claimed_by_id) {
+    return "未认领";
+  }
+  return row.claimed_by_name || `用户 ${row.claimed_by_id}`;
+}
+
 function resetStockDialog() {
   stockDialog.id = null;
   stockDialog.isEdit = false;
@@ -521,6 +756,7 @@ function resetStockDialog() {
     color: "",
     country: "",
     warehouse_region: "",
+    external_warehouse_name: "",
     initial_qty: 0,
     initial_in_transit_qty: 0,
     current_qty: 0,
@@ -540,7 +776,7 @@ async function loadStocks() {
   const [productCode, color] = parseSkuKey(stockFilters.sku_key);
   loading.stocks = true;
   try {
-    const normalizedKeyword = String(stockFilters.keyword || "").trim().replace(/\s+/g, " ");
+    const normalizedKeyword = String(stockFilters.keyword || "").trim();
     const response = await getInventoryStocks({
       page: stockPagination.page,
       page_size: stockPagination.page_size,
@@ -549,11 +785,16 @@ async function loadStocks() {
       color: color || undefined,
       country: stockFilters.country || undefined,
       warehouse_region: stockFilters.warehouse_region || undefined,
-      low_stock_threshold: Number.isFinite(Number(stockFilters.low_stock_threshold))
+      external_warehouse_name: stockFilters.external_warehouse_name || undefined,
+      scope: inventoryScope.value,
+      sort_by: stockFilters.sort_by || undefined,
+      sort_order: stockFilters.sort_order || undefined,
+      low_stock_threshold: stockFilters.low_stock_threshold !== null && stockFilters.low_stock_threshold !== ""
         ? Number(stockFilters.low_stock_threshold)
         : undefined
     });
     stockRows.value = response.items || [];
+    selectedStockRows.value = [];
     stockPagination.total = response.total || 0;
   } finally {
     loading.stocks = false;
@@ -569,7 +810,9 @@ async function handleInventoryImportChange(uploadFile) {
   loading.importing = true;
   try {
     const response = await importInventoryStocks(raw);
-    ElMessage.success(`导入完成：新增 ${response.created_count} 条，跳过 ${response.skipped_count} 条`);
+    ElMessage.success(
+      "导入完成：新增 " + response.created_count + " 条，跳过 " + response.skipped_count + " 条"
+    );
     await loadStocks();
   } finally {
     loading.importing = false;
@@ -602,7 +845,10 @@ function resetStockFilters() {
   stockFilters.sku_key = "";
   stockFilters.country = "";
   stockFilters.warehouse_region = "";
+  stockFilters.external_warehouse_name = "";
   stockFilters.low_stock_threshold = null;
+  stockFilters.sort_by = "";
+  stockFilters.sort_order = "";
   handleStockSearch();
 }
 
@@ -611,6 +857,9 @@ function applyFiltersFromRouteQuery() {
   stockFilters.sku_key = buildSkuKey(...parseSkuKey(route.query.sku_key));
   stockFilters.country = String(route.query.country || "").trim();
   stockFilters.warehouse_region = String(route.query.warehouse_region || "").trim();
+  stockFilters.external_warehouse_name = String(route.query.external_warehouse_name || "").trim();
+  stockFilters.sort_by = String(route.query.sort_by || "").trim();
+  stockFilters.sort_order = String(route.query.sort_order || "").trim();
   const threshold = Number.parseInt(String(route.query.low_stock_threshold || "").trim(), 10);
   stockFilters.low_stock_threshold = Number.isInteger(threshold) && threshold >= 0 ? threshold : null;
 }
@@ -619,13 +868,196 @@ function goToWarehouseSettings() {
   router.push("/settings/basic");
 }
 
+function handleStockSelectionChange(rows) {
+  selectedStockRows.value = rows || [];
+}
+
+async function handleClaimStock(row) {
+  if (!canClaimStock(row)) {
+    return;
+  }
+
+  claimingStockId.value = row.id;
+  try {
+    await claimInventoryStock(row.id);
+    ElMessage.success("认领成功");
+    await loadStocks();
+  } finally {
+    claimingStockId.value = null;
+  }
+}
+
+async function handleBatchClaimStocks() {
+  const rows = claimableSelectedStockRows.value;
+  if (!rows.length) {
+    ElMessage.warning("请先选择未认领库存");
+    return;
+  }
+
+  loading.batchClaiming = true;
+  try {
+    const response = await batchClaimInventoryStocks(rows.map((row) => row.id));
+    ElMessage.success(
+      "已认领 " + (response.claimed_count || 0) + " 条，跳过 " + (response.skipped_count || 0) + " 条"
+    );
+    selectedStockRows.value = [];
+    await loadStocks();
+  } finally {
+    loading.batchClaiming = false;
+  }
+}
+
+async function handleBatchUnclaimStocks() {
+  const rows = unclaimableSelectedStockRows.value;
+  if (!rows.length) {
+    ElMessage.warning("请先选择已认领库存");
+    return;
+  }
+
+  try {
+    await ElMessageBox.confirm(
+      "确认取消选中的 " + rows.length + " 条库存认领？取消后这些库存会从我的库存管理中移除。",
+      "批量取消认领",
+      {
+        confirmButtonText: "批量取消认领",
+        cancelButtonText: "返回",
+        type: "warning"
+      }
+    );
+  } catch {
+    return;
+  }
+
+  loading.batchUnclaiming = true;
+  try {
+    const response = await batchUnclaimInventoryStocks(rows.map((row) => row.id));
+    ElMessage.success(
+      "已取消认领 " + (response.unclaimed_count || 0) + " 条，跳过 " + (response.skipped_count || 0) + " 条"
+    );
+    selectedStockRows.value = [];
+    if (stockRows.value.length === rows.length && stockPagination.page > 1) {
+      stockPagination.page -= 1;
+    }
+    await loadStocks();
+  } finally {
+    loading.batchUnclaiming = false;
+  }
+}
+
+async function handleUnclaimStock(row) {
+  if (!canUnclaimStock(row)) {
+    return;
+  }
+
+  try {
+    await ElMessageBox.confirm(
+      "取消认领后，这条库存会回到总库存未认领状态。",
+      "取消认领",
+      {
+        confirmButtonText: "取消认领",
+        cancelButtonText: "返回",
+        type: "warning"
+      }
+    );
+  } catch {
+    return;
+  }
+
+  unclaimingStockId.value = row.id;
+  try {
+    await unclaimInventoryStock(row.id);
+    ElMessage.success("已取消认领");
+    if (stockRows.value.length === 1 && stockPagination.page > 1) {
+      stockPagination.page -= 1;
+    }
+    await loadStocks();
+  } finally {
+    unclaimingStockId.value = null;
+  }
+}
+
+async function handleDashboardVisibilityChange(row, value) {
+  if (!row?.id || !isClaimedByCurrentUser(row)) {
+    return;
+  }
+
+  const previousValue = row.dashboard_visible !== 0;
+  row.dashboard_visible = value ? 1 : 0;
+  dashboardVisibilityUpdatingId.value = row.id;
+  try {
+    const updated = await updateInventoryDashboardVisibility(row.id, Boolean(value));
+    Object.assign(row, updated);
+    ElMessage.success(value ? "已显示在监控面板" : "已从监控面板隐藏");
+  } catch (error) {
+    row.dashboard_visible = previousValue ? 1 : 0;
+    throw error;
+  } finally {
+    dashboardVisibilityUpdatingId.value = null;
+  }
+}
+
+function handleStockSortChange({ prop, order }) {
+  if (prop !== "current_qty") {
+    stockFilters.sort_by = "";
+    stockFilters.sort_order = "";
+    return;
+  }
+  stockFilters.sort_by = "current_qty";
+  stockFilters.sort_order = order === "ascending" ? "asc" : "desc";
+}
+
+watch(
+  () => stockFilters.country,
+  () => {
+    if (!filteredWarehouseRegionOptions.value.some((item) => item.config_value === stockFilters.warehouse_region)) {
+      stockFilters.warehouse_region = "";
+    }
+    if (!filteredExternalWarehouseOptions.value.includes(stockFilters.external_warehouse_name)) {
+      stockFilters.external_warehouse_name = "";
+    }
+  }
+);
+
+watch(
+  () => stockFilters.warehouse_region,
+  () => {
+    if (!filteredExternalWarehouseOptions.value.includes(stockFilters.external_warehouse_name)) {
+      stockFilters.external_warehouse_name = "";
+    }
+  }
+);
+
+watch(
+  () => stockDialog.form.country,
+  () => {
+    if (!dialogWarehouseRegionOptions.value.some((item) => item.config_value === stockDialog.form.warehouse_region)) {
+      stockDialog.form.warehouse_region = "";
+    }
+    if (!dialogExternalWarehouseOptions.value.includes(stockDialog.form.external_warehouse_name)) {
+      stockDialog.form.external_warehouse_name = "";
+    }
+  }
+);
+
+watch(
+  () => stockDialog.form.warehouse_region,
+  () => {
+    if (!dialogExternalWarehouseOptions.value.includes(stockDialog.form.external_warehouse_name)) {
+      stockDialog.form.external_warehouse_name = "";
+    }
+  }
+);
+
 watch(
   () => [
     stockFilters.keyword,
     stockFilters.sku_key,
     stockFilters.country,
     stockFilters.warehouse_region,
-    stockFilters.low_stock_threshold
+    stockFilters.external_warehouse_name,
+    stockFilters.low_stock_threshold,
+    stockFilters.sort_by,
+    stockFilters.sort_order
   ],
   () => {
     stockPagination.page = 1;
@@ -635,6 +1067,15 @@ watch(
     stockSearchDebounceTimer = setTimeout(() => {
       loadStocks();
     }, 300);
+  }
+);
+
+watch(
+  () => route.name,
+  () => {
+    selectedStockRows.value = [];
+    stockPagination.page = 1;
+    loadStocks();
   }
 );
 
@@ -657,6 +1098,7 @@ function openStockDialog(row = null) {
       color: row.color,
       country: row.country,
       warehouse_region: row.warehouse_region,
+      external_warehouse_name: row.external_warehouse_name || "",
       initial_qty: 0,
       initial_in_transit_qty: 0,
       current_qty: row.current_qty,
@@ -681,6 +1123,7 @@ async function submitStockDialog() {
         color: stockDialog.form.color,
         country: stockDialog.form.country,
         warehouse_region: stockDialog.form.warehouse_region,
+        external_warehouse_name: stockDialog.form.external_warehouse_name,
         remark: stockDialog.form.remark
       });
     } else {
@@ -689,6 +1132,7 @@ async function submitStockDialog() {
         color: stockDialog.form.color,
         country: stockDialog.form.country,
         warehouse_region: stockDialog.form.warehouse_region,
+        external_warehouse_name: stockDialog.form.external_warehouse_name,
         initial_qty: stockDialog.form.initial_qty,
         initial_in_transit_qty: stockDialog.form.initial_in_transit_qty,
         remark: stockDialog.form.remark
@@ -707,16 +1151,23 @@ async function handleDeleteStock(row) {
     return;
   }
 
+  const warningMessage =
+    "确定删除“" +
+    (row.product_name || row.product_code) +
+    " / " +
+    row.country +
+    " / " +
+    row.warehouse_region +
+    "”吗？" +
+    (row.external_warehouse_name ? " 外部仓区：" + row.external_warehouse_name + "。" : " ") +
+    "这会同时删除该库存的流水记录。";
+
   try {
-    await ElMessageBox.confirm(
-      `确定删除“${row.product_name || row.product_code} / ${row.country} / ${row.warehouse_region}”吗？这会同时删除该库存的流水记录。`,
-      "删除库存",
-      {
-        confirmButtonText: "删除",
-        cancelButtonText: "取消",
-        type: "warning"
-      }
-    );
+    await ElMessageBox.confirm(warningMessage, "删除库存", {
+      confirmButtonText: "删除",
+      cancelButtonText: "取消",
+      type: "warning"
+    });
   } catch {
     return;
   }
@@ -734,6 +1185,63 @@ async function handleDeleteStock(row) {
   }
 }
 
+async function handleBatchDeleteStocks() {
+  const rows = selectedStockRows.value.filter((item) => item?.id);
+  if (!rows.length) {
+    ElMessage.warning("请先选择要删除的库存");
+    return;
+  }
+
+  const previewRows = rows.slice(0, 3).map(
+    (row) =>
+      (row.product_name || row.product_code) +
+      " / " +
+      row.country +
+      " / " +
+      row.warehouse_region +
+      (row.external_warehouse_name ? " / " + row.external_warehouse_name : "")
+  );
+  const warningMessage =
+    "确定批量删除选中的 " +
+    rows.length +
+    " 条库存吗？\n" +
+    previewRows.join("\n") +
+    (rows.length > 3 ? "\n..." : "") +
+    "\n这会同时删除对应的库存流水记录。";
+
+  try {
+    await ElMessageBox.confirm(warningMessage, "批量删除库存", {
+      confirmButtonText: "删除",
+      cancelButtonText: "取消",
+      type: "warning"
+    });
+  } catch {
+    return;
+  }
+
+  loading.batchDeleting = true;
+  try {
+    const results = await Promise.allSettled(
+      rows.map((row) => deleteInventoryStock(row.id))
+    );
+    const successCount = results.filter((result) => result.status === "fulfilled").length;
+    const failureCount = results.length - successCount;
+
+    if (failureCount > 0) {
+      ElMessage.warning("成功 " + successCount + " 条，失败 " + failureCount + " 条");
+    } else {
+      ElMessage.success("成功 " + successCount + " 条，失败 " + failureCount + " 条");
+    }
+
+    if (successCount >= stockRows.value.length && stockPagination.page > 1) {
+      stockPagination.page -= 1;
+    }
+    selectedStockRows.value = [];
+    await loadStocks();
+  } finally {
+    loading.batchDeleting = false;
+  }
+}
 function openAdjustDialog(row) {
   adjustDialog.stock = { ...row };
   adjustDialog.form = {
@@ -923,6 +1431,10 @@ onMounted(async () => {
   color: #94a3b8;
 }
 
+.muted-text {
+  color: #94a3b8;
+}
+
 .table-actions {
   display: flex;
   align-items: center;
@@ -939,6 +1451,11 @@ onMounted(async () => {
 
 .full-width {
   width: 100%;
+}
+
+.preserve-whitespace {
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .drawer-head {
@@ -974,6 +1491,10 @@ onMounted(async () => {
 }
 
 @media (max-width: 720px) {
+  :deep(.transaction-drawer) {
+    width: 94vw !important;
+  }
+
   .inventory-hero__stats {
     grid-template-columns: 1fr;
   }

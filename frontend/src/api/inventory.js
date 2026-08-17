@@ -53,6 +53,50 @@ export function getInventoryTransactions(id) {
   });
 }
 
+export function claimInventoryStock(id) {
+  return request({
+    url: `/inventory/stocks/${id}/claim`,
+    method: "post"
+  });
+}
+
+export function batchClaimInventoryStocks(stockIds) {
+  return request({
+    url: "/inventory/stocks/batch-claim",
+    method: "post",
+    data: {
+      stock_ids: stockIds
+    }
+  });
+}
+
+export function batchUnclaimInventoryStocks(stockIds) {
+  return request({
+    url: "/inventory/stocks/batch-unclaim",
+    method: "post",
+    data: {
+      stock_ids: stockIds
+    }
+  });
+}
+
+export function unclaimInventoryStock(id) {
+  return request({
+    url: `/inventory/stocks/${id}/unclaim`,
+    method: "post"
+  });
+}
+
+export function updateInventoryDashboardVisibility(id, dashboardVisible) {
+  return request({
+    url: `/inventory/stocks/${id}/dashboard-visibility`,
+    method: "patch",
+    data: {
+      dashboard_visible: dashboardVisible
+    }
+  });
+}
+
 export function importInventoryStocks(file) {
   const formData = new FormData();
   formData.append("file", file);

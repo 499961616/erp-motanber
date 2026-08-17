@@ -31,9 +31,38 @@ export function resetUserPassword(id, data) {
   });
 }
 
+export function deleteUser(id) {
+  return request({
+    url: `/users/${id}`,
+    method: "delete"
+  });
+}
+
 export function changeCurrentUserPassword(data) {
   return request({
     url: "/users/me/change-password",
+    method: "put",
+    data
+  });
+}
+
+export function getUserDataPermissionTree() {
+  return request({
+    url: "/users/data-permission-tree",
+    method: "get"
+  });
+}
+
+export function getUserDataPermissions(id) {
+  return request({
+    url: `/users/${id}/data-permissions`,
+    method: "get"
+  });
+}
+
+export function updateUserDataPermissions(id, data) {
+  return request({
+    url: `/users/${id}/data-permissions`,
     method: "put",
     data
   });

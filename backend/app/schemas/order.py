@@ -19,8 +19,10 @@ class OrderBase(BaseModel):
     color: str
     country: str
     erp_warehouse_region: str
+    erp_warehouse_address: str | None = None
     supplier_name: str | None = None
     order_amount: float | None = None
+    first_leg_fee_amount: float | None = None
     purchase_confirm_status: int
     current_status: str
     factory_ship_date: datetime | None = None
@@ -225,8 +227,10 @@ class OrderCreateRequest(BaseModel):
     color: str = Field(..., max_length=50)
     country: str = Field(..., max_length=50)
     erp_warehouse_region: str = Field(..., max_length=100)
+    erp_warehouse_address: str | None = Field(None, max_length=120)
     supplier_name: str | None = Field(None, max_length=100)
     order_amount: float | None = None
+    first_leg_fee_amount: float | None = None
     purchase_confirm_status: int = 0
     current_status: str = "CREATED"
     factory_ship_date: datetime | None = None
@@ -263,7 +267,9 @@ class BatchOrderCreateRequest(BaseModel):
     order_date: datetime | None = None
     country: str = Field(..., max_length=50)
     erp_warehouse_region: str = Field(..., max_length=100)
+    erp_warehouse_address: str | None = Field(None, max_length=120)
     supplier_name: str | None = Field(None, max_length=100)
+    first_leg_fee_amount: float | None = None
     purchase_confirm_status: int = 0
     current_status: str = "CREATED"
     factory_ship_date: datetime | None = None
@@ -294,8 +300,10 @@ class OrderUpdateRequest(BaseModel):
     color: str | None = Field(None, max_length=50)
     country: str | None = Field(None, max_length=50)
     erp_warehouse_region: str | None = Field(None, max_length=100)
+    erp_warehouse_address: str | None = Field(None, max_length=120)
     supplier_name: str | None = Field(None, max_length=100)
     order_amount: float | None = None
+    first_leg_fee_amount: float | None = None
     purchase_confirm_status: int | None = None
     current_status: str | None = Field(None, max_length=50)
     factory_ship_date: datetime | None = None
@@ -341,3 +349,26 @@ class OrderDetailResponse(OrderSummary):
 
 class BatchOrderCreateResponse(BaseModel):
     item: OrderDetailResponse
+
+
+class OrderImportParsedItem(BaseModel):
+    product_name: str
+    product_code: str
+    goods_name: str
+    color: str
+    quantity: int
+    order_amount: float | None = None
+    remark: str | None = None
+
+
+class OrderImportErrorItem(BaseModel):
+    row_no: int
+    message: str
+
+
+class OrderImportParseResponse(BaseModel):
+    items: list[OrderImportParsedItem]
+    errors: list[OrderImportErrorItem]
+    total_count: int
+    valid_count: int
+    error_count: int

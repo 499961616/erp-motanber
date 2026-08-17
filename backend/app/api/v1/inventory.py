@@ -10,6 +10,10 @@ from app.models.user import User
 from app.schemas.config import ConfigOptionItem
 from app.schemas.inventory import (
     InventoryAdjustmentRequest,
+    InventoryBatchClaimRequest,
+    InventoryBatchClaimResponse,
+    InventoryBatchUnclaimResponse,
+    InventoryDashboardVisibilityRequest,
     InventoryImportResponse,
     InventoryStockCreateRequest,
     InventoryStockItem,
@@ -20,19 +24,25 @@ from app.schemas.inventory import (
 )
 from app.services.inventory_service import (
     adjust_inventory_stock,
+    batch_claim_inventory_stocks,
+    batch_unclaim_inventory_stocks,
     build_inventory_import_template,
+    claim_inventory_stock,
     create_inventory_stock,
     delete_inventory_stock,
     import_inventory_stocks,
     list_inventory_stocks,
     list_inventory_transactions,
     list_inventory_warehouse_regions,
+    unclaim_inventory_stock,
+    update_inventory_dashboard_visibility,
     update_inventory_stock,
 )
 
 
 router = APIRouter()
 inventory_user = require_roles("admin", "purchaser")
+inventory_operator = require_roles("user")
 
 
 def _raise_inventory_error(error_key: str, *, creating: bool = False, updating: bool = False) -> None:
@@ -57,8 +67,10 @@ def _raise_inventory_error(error_key: str, *, creating: bool = False, updating: 
 @router.get("/warehouse-regions", response_model=list[ConfigOptionItem])
 def get_inventory_warehouse_regions(
     db: Session = Depends(get_db),
-    _: User = Depends(inventory_user),
+    _: User = Depends(get_current_user),
 ):
+    if not user_has_any_role(_, "admin", "purchaser", "user"):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Permission denied")
     items = list_inventory_warehouse_regions(db)
     return [ConfigOptionItem.model_validate(item) for item in items]
 
@@ -125,7 +137,11 @@ def get_inventory_stocks(
     color: str | None = Query(None),
     country: str | None = Query(None),
     warehouse_region: str | None = Query(None),
+    external_warehouse_name: str | None = Query(None),
     low_stock_threshold: int | None = Query(None, ge=0),
+    scope: str | None = Query(None),
+    sort_by: str | None = Query(None),
+    sort_order: str | None = Query(None),
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
@@ -142,9 +158,109 @@ def get_inventory_stocks(
         color=color,
         country=country,
         warehouse_region=warehouse_region,
+        external_warehouse_name=external_warehouse_name,
         low_stock_threshold=low_stock_threshold,
+        sort_by=sort_by,
+        sort_order=sort_order,
+        scope=scope,
+        operator_id=user.id,
+        visibility_user=user,
     )
     return InventoryStockListResponse(items=items, total=total, page=page, page_size=page_size)
+
+
+@router.post("/stocks/{stock_id}/claim", response_model=InventoryStockItem)
+def claim_inventory_stock_api(
+    stock_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(inventory_operator),
+):
+    try:
+        item = claim_inventory_stock(
+            db,
+            stock_id=stock_id,
+            operator_id=user.id,
+            operator_name=user.real_name or user.username,
+        )
+    except ValueError as exc:
+        if str(exc) == "STOCK_ALREADY_CLAIMED":
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Inventory stock already claimed") from exc
+        raise
+    if item is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Inventory stock not found")
+    return item
+
+
+@router.post("/stocks/batch-claim", response_model=InventoryBatchClaimResponse)
+def batch_claim_inventory_stock_api(
+    payload: InventoryBatchClaimRequest,
+    db: Session = Depends(get_db),
+    user: User = Depends(inventory_operator),
+):
+    claimed_count, skipped_count = batch_claim_inventory_stocks(
+        db,
+        stock_ids=payload.stock_ids,
+        operator_id=user.id,
+        operator_name=user.real_name or user.username,
+    )
+    return InventoryBatchClaimResponse(claimed_count=claimed_count, skipped_count=skipped_count)
+
+
+@router.post("/stocks/batch-unclaim", response_model=InventoryBatchUnclaimResponse)
+def batch_unclaim_inventory_stock_api(
+    payload: InventoryBatchClaimRequest,
+    db: Session = Depends(get_db),
+    user: User = Depends(inventory_operator),
+):
+    unclaimed_count, skipped_count = batch_unclaim_inventory_stocks(
+        db,
+        stock_ids=payload.stock_ids,
+        operator_id=user.id,
+    )
+    return InventoryBatchUnclaimResponse(unclaimed_count=unclaimed_count, skipped_count=skipped_count)
+
+
+@router.post("/stocks/{stock_id}/unclaim", response_model=InventoryStockItem)
+def unclaim_inventory_stock_api(
+    stock_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(inventory_operator),
+):
+    try:
+        item = unclaim_inventory_stock(db, stock_id=stock_id, operator_id=user.id)
+    except ValueError as exc:
+        if str(exc) == "STOCK_NOT_CLAIMED_BY_USER":
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Inventory stock is not claimed by current user") from exc
+        raise
+    if item is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Inventory stock not found")
+    return item
+
+
+@router.patch("/stocks/{stock_id}/dashboard-visibility", response_model=InventoryStockItem)
+def update_inventory_dashboard_visibility_api(
+    stock_id: int,
+    payload: InventoryDashboardVisibilityRequest,
+    db: Session = Depends(get_db),
+    user: User = Depends(inventory_operator),
+):
+    try:
+        item = update_inventory_dashboard_visibility(
+            db,
+            stock_id=stock_id,
+            operator_id=user.id,
+            payload=payload,
+        )
+    except ValueError as exc:
+        if str(exc) == "STOCK_NOT_CLAIMED_BY_USER":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Inventory stock is not claimed by current user",
+            ) from exc
+        raise
+    if item is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Inventory stock not found")
+    return item
 
 
 @router.post("/stocks", response_model=InventoryStockItem, status_code=status.HTTP_201_CREATED)
@@ -229,8 +345,10 @@ def adjust_inventory_stock_api(
 def get_inventory_transactions(
     stock_id: int,
     db: Session = Depends(get_db),
-    _: User = Depends(inventory_user),
+    user: User = Depends(get_current_user),
 ):
+    if not user_has_any_role(user, "admin", "purchaser", "user"):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Permission denied")
     items = list_inventory_transactions(db, stock_id)
     return InventoryTransactionListResponse(
         items=[InventoryTransactionItem.model_validate(item) for item in items]

@@ -108,7 +108,9 @@ VALUES
   ('order_status', 'OVERSEAS_SHIPPED', '海外已发货', 7, 1, '订单状态枚举'),
   ('order_status', 'OVERSEAS_ARRIVED', '海外已到仓', 8, 1, '订单状态枚举'),
   ('order_status', 'DOMESTIC_FINISHED', '终态(国内仓)', 9, 1, '订单状态枚举'),
-  ('order_status', 'CANCELLED', '已取消', 10, 1, '订单状态枚举')
+  ('order_status', 'CANCELLED', '已取消', 10, 1, '订单状态枚举'),
+  ('order_status', 'VOID_REQUESTED', '申请作废', 11, 1, '订单状态枚举'),
+  ('order_status', 'VOIDED', '已作废', 12, 1, '订单状态枚举')
 ON DUPLICATE KEY UPDATE
   config_value = VALUES(config_value),
   sort_no = VALUES(sort_no),

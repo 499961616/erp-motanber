@@ -35,10 +35,19 @@
             {{ formatDateTime(row.created_at) }}
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="140" fixed="right">
+        <el-table-column label="操作" width="260" fixed="right">
           <template #default="{ row }">
             <el-button link type="primary" @click="openDialog(row)">编辑</el-button>
+            <el-button link type="primary" @click="openPermissionDialog(row)">权限</el-button>
             <el-button link @click="openPasswordDialog(row)">重置密码</el-button>
+            <el-button
+              link
+              type="danger"
+              :disabled="row.id === currentUser?.id"
+              @click="handleDeleteUser(row)"
+            >
+              删除
+            </el-button>
           </template>
         </el-table-column>
       </el-table>
@@ -108,14 +117,51 @@
         <el-button type="primary" :loading="passwordSaving" @click="submitPasswordDialog">保存</el-button>
       </template>
     </el-dialog>
+
+    <el-dialog v-model="permissionDialog.visible" title="数据权限" width="720px">
+      <div class="permission-head">
+        <el-input v-model="permissionDialog.username" disabled />
+        <el-button :loading="permissionDialog.loading" @click="fetchPermissionTree">刷新</el-button>
+      </div>
+      <el-alert
+        v-if="permissionDialog.isAdmin"
+        type="info"
+        show-icon
+        :closable="false"
+        title="管理员默认拥有全部数据权限，下面配置仅作为备用记录。"
+      />
+      <el-tree
+        ref="permissionTreeRef"
+        class="permission-tree"
+        node-key="id"
+        show-checkbox
+        :data="permissionDialog.tree"
+        :props="{ label: 'label', children: 'children' }"
+        default-expand-all
+      />
+      <template #footer>
+        <el-button @click="permissionDialog.visible = false">取消</el-button>
+        <el-button type="primary" :loading="permissionDialog.saving" @click="submitPermissionDialog">保存</el-button>
+      </template>
+    </el-dialog>
   </MainLayout>
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref } from "vue";
-import { ElMessage } from "element-plus";
+import { computed, nextTick, onMounted, reactive, ref } from "vue";
+import { ElMessage, ElMessageBox } from "element-plus";
+import { formatDateTime } from "../utils/common";
 
-import { createUser, getUserList, resetUserPassword, updateUser } from "../api/user";
+import {
+  createUser,
+  deleteUser,
+  getUserDataPermissions,
+  getUserDataPermissionTree,
+  getUserList,
+  resetUserPassword,
+  updateUser,
+  updateUserDataPermissions
+} from "../api/user";
 import MainLayout from "../layouts/MainLayout.vue";
 import { getCurrentUser } from "../utils/auth";
 
@@ -139,6 +185,18 @@ const passwordDialog = reactive({
   userId: null,
   username: "",
   password: ""
+});
+
+const permissionTreeRef = ref(null);
+const permissionDialog = reactive({
+  visible: false,
+  loading: false,
+  saving: false,
+  userId: null,
+  username: "",
+  isAdmin: false,
+  tree: [],
+  checkedKeys: []
 });
 
 const filteredUsers = computed(() => {
@@ -179,13 +237,6 @@ function formatRole(roleCode) {
     admin: "管理员"
   };
   return roleMap[roleCode] || roleCode || "-";
-}
-
-function formatDateTime(value) {
-  if (!value) {
-    return "-";
-  }
-  return String(value).replace("T", " ").slice(0, 19);
 }
 
 async function fetchUsers() {
@@ -282,6 +333,90 @@ async function submitPasswordDialog() {
   }
 }
 
+function flattenPermissionTree(nodes = []) {
+  return nodes.flatMap((node) => [node, ...flattenPermissionTree(node.children || [])]);
+}
+
+function normalizePermissionValue(value) {
+  return (value || "").trim();
+}
+
+function samePermissionScope(left = {}, right = {}) {
+  return [
+    "country",
+    "erp_warehouse_region",
+    "erp_warehouse_address",
+    "product_code",
+    "color"
+  ].every((field) => normalizePermissionValue(left[field]) === normalizePermissionValue(right[field]));
+}
+
+async function fetchPermissionTree() {
+  permissionDialog.loading = true;
+  try {
+    const tree = await getUserDataPermissionTree();
+    permissionDialog.tree = tree || [];
+  } finally {
+    permissionDialog.loading = false;
+  }
+}
+
+async function openPermissionDialog(row) {
+  permissionDialog.visible = true;
+  permissionDialog.userId = row.id;
+  permissionDialog.username = row.username;
+  permissionDialog.isAdmin = (row.roles || []).includes("admin");
+  permissionDialog.checkedKeys = [];
+  await fetchPermissionTree();
+  const response = await getUserDataPermissions(row.id);
+  const nodes = flattenPermissionTree(permissionDialog.tree);
+  permissionDialog.checkedKeys = (response.items || [])
+    .map((item) => nodes.find((node) => samePermissionScope(node.permission, item))?.id)
+    .filter(Boolean);
+  await nextTick();
+  permissionTreeRef.value?.setCheckedKeys(permissionDialog.checkedKeys);
+}
+
+async function submitPermissionDialog() {
+  const checkedNodes = permissionTreeRef.value?.getCheckedNodes(false, false) || [];
+  permissionDialog.saving = true;
+  try {
+    await updateUserDataPermissions(permissionDialog.userId, {
+      items: checkedNodes.map((node) => node.permission).filter(Boolean)
+    });
+    ElMessage.success("数据权限已保存");
+    permissionDialog.visible = false;
+  } finally {
+    permissionDialog.saving = false;
+  }
+}
+
+async function handleDeleteUser(row) {
+  if (row.id === currentUser?.id) {
+    ElMessage.warning("不能删除当前登录账号");
+    return;
+  }
+
+  try {
+    await ElMessageBox.confirm(
+      `确定删除账号「${row.username}」吗？删除后该账号将无法登录；已有订单记录的账号不能删除，请改为停用。`,
+      "删除账号",
+      {
+        type: "warning",
+        confirmButtonText: "删除",
+        cancelButtonText: "取消",
+        confirmButtonClass: "el-button--danger"
+      }
+    );
+  } catch {
+    return;
+  }
+
+  await deleteUser(row.id);
+  ElMessage.success("账号已删除");
+  await fetchUsers();
+}
+
 onMounted(fetchUsers);
 </script>
 
@@ -324,5 +459,20 @@ onMounted(fetchUsers);
   color: #6c7885;
   font-size: 12px;
   line-height: 1.5;
+}
+
+.permission-head {
+  display: flex;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.permission-tree {
+  max-height: 520px;
+  overflow: auto;
+  margin-top: 12px;
+  border: 1px solid #ebeef5;
+  border-radius: 8px;
+  padding: 10px;
 }
 </style>

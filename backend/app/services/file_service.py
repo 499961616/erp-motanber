@@ -13,6 +13,17 @@ from app.models.file_attachment import FileAttachment
 ORDER_SCREENSHOT_TYPE = "ORDER_SCREENSHOT"
 ORDER_TRANSFER_SCREENSHOT_TYPE = "ORDER_TRANSFER_SCREENSHOT"
 PRODUCT_CATALOG_IMAGE_MAX_SIZE = 5 * 1024 * 1024
+ORDER_IMAGE_MAX_SIZE = 10 * 1024 * 1024
+
+ALLOWED_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+# Map PIL-detected format to a safe storage suffix. Anything not listed
+# (e.g. SVG/HTML/BMP) is rejected to avoid unsafe stored file types.
+IMAGE_FORMAT_SUFFIX = {
+    "PNG": ".png",
+    "JPEG": ".jpg",
+    "WEBP": ".webp",
+    "GIF": ".gif",
+}
 
 
 def _get_upload_root() -> Path:
@@ -21,8 +32,29 @@ def _get_upload_root() -> Path:
     return root
 
 
-def _build_storage_name(original_name: str) -> str:
-    return f"{uuid4().hex}{Path(original_name).suffix.lower()}"
+def _validate_image_content(content: bytes, *, max_size: int, size_error: str, invalid_error: str) -> str:
+    """Validate uploaded bytes are a real image and return a safe storage suffix.
+
+    Raises ValueError with a friendly code on oversize or invalid/unsafe content.
+    """
+    if len(content) > max_size:
+        raise ValueError(size_error)
+
+    try:
+        image = Image.open(BytesIO(content))
+        image.verify()
+        image_format = image.format
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(invalid_error) from exc
+
+    suffix = IMAGE_FORMAT_SUFFIX.get((image_format or "").upper())
+    if suffix is None:
+        raise ValueError(invalid_error)
+    return suffix
+
+
+def _build_storage_name(suffix: str) -> str:
+    return f"{uuid4().hex}{suffix}"
 
 
 def _save_order_file(
@@ -38,9 +70,18 @@ def _save_order_file(
     order_dir.mkdir(parents=True, exist_ok=True)
 
     original_name = file.filename or "upload.png"
-    storage_name = _build_storage_name(original_name)
-    target_path = order_dir / storage_name
+    if Path(original_name).suffix.lower() not in ALLOWED_IMAGE_SUFFIXES:
+        raise ValueError("ORDER_IMAGE_INVALID")
+
     content = file.file.read()
+    suffix = _validate_image_content(
+        content,
+        max_size=ORDER_IMAGE_MAX_SIZE,
+        size_error="ORDER_IMAGE_SIZE_EXCEEDED",
+        invalid_error="ORDER_IMAGE_INVALID",
+    )
+    storage_name = _build_storage_name(suffix)
+    target_path = order_dir / storage_name
     target_path.write_bytes(content)
 
     attachment = FileAttachment(
@@ -96,18 +137,15 @@ def save_product_catalog_image(file: UploadFile) -> str:
     product_dir = upload_root / "product-catalog"
     product_dir.mkdir(parents=True, exist_ok=True)
 
-    original_name = file.filename or "product.png"
     content = file.file.read()
-    if len(content) > PRODUCT_CATALOG_IMAGE_MAX_SIZE:
-        raise ValueError("PRODUCT_IMAGE_SIZE_EXCEEDED")
+    suffix = _validate_image_content(
+        content,
+        max_size=PRODUCT_CATALOG_IMAGE_MAX_SIZE,
+        size_error="PRODUCT_IMAGE_SIZE_EXCEEDED",
+        invalid_error="PRODUCT_IMAGE_INVALID",
+    )
 
-    try:
-        image = Image.open(BytesIO(content))
-        image.verify()
-    except Exception as exc:  # noqa: BLE001
-        raise ValueError("PRODUCT_IMAGE_INVALID") from exc
-
-    storage_name = _build_storage_name(original_name)
+    storage_name = _build_storage_name(suffix)
     target_path = product_dir / storage_name
     target_path.write_bytes(content)
     return f"/uploads/product-catalog/{storage_name}"
@@ -179,12 +217,17 @@ def get_order_transfer_screenshot(db: Session, order_id: int, attachment_id: int
 
 
 def delete_order_attachment(db: Session, attachment: FileAttachment) -> None:
+    upload_root = _get_upload_root()
     file_url = attachment.file_url.lstrip("/")
     file_path = Path(file_url)
     if not file_path.is_absolute():
-        file_path = _get_upload_root().parent / file_path
-    if file_path.exists():
-        file_path.unlink()
+        file_path = upload_root.parent / file_path
+
+    resolved_path = file_path.resolve()
+    upload_root_resolved = str(upload_root.resolve())
+    # Guard against path traversal: only remove files inside the upload root.
+    if str(resolved_path).startswith(upload_root_resolved) and resolved_path.exists():
+        resolved_path.unlink()
 
     db.delete(attachment)
     db.commit()

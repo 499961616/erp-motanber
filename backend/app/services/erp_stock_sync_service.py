@@ -1,14 +1,20 @@
 import asyncio
 import base64
+import csv
 import json
+import os
 import re
 import tempfile
 import time
 from dataclasses import asdict, dataclass
 from datetime import datetime
+from io import BytesIO, StringIO
 from pathlib import Path
+from urllib.parse import urlparse
 
 import requests
+from openpyxl import Workbook, load_workbook
+from openpyxl.styles import Alignment, Font, PatternFill
 from playwright.async_api import async_playwright
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
@@ -51,8 +57,6 @@ JOB_STATUS_RUNNING = "RUNNING"
 JOB_STATUS_SUCCESS = "SUCCESS"
 JOB_STATUS_PARTIAL_FAILED = "PARTIAL_FAILED"
 JOB_STATUS_FAILED = "FAILED"
-
-
 @dataclass
 class ExternalInventoryRecord:
     sku: str
@@ -68,12 +72,14 @@ class ExternalInventoryRecord:
 
 
 def _normalize_text(value) -> str:
-    return str(value or "").strip()
+    if value is None:
+        return ""
+    return str(value).strip()
 
 
 def _normalize_label(value: str | None) -> str:
     normalized = _normalize_text(value)
-    normalized = normalized.replace("：", ":")
+    normalized = normalized.replace("\uff1a", ":")
     normalized = normalized.replace(" ", "")
     normalized = normalized.replace("\n", "")
     normalized = normalized.replace("\r", "")
@@ -87,7 +93,26 @@ def _format_dt(value: datetime | None) -> str | None:
     return value.strftime("%Y-%m-%d %H:%M:%S")
 
 
-def _to_config_item(system_config: SystemApiConfig, detail_config: ErpStockSyncConfig) -> ErpStockSyncConfigItem:
+CREDENTIAL_MASK = "******"
+
+
+def _mask_secret(value: str | None) -> str | None:
+    # Return a fixed mask instead of the plaintext secret so it is never
+    # exposed through DTOs returned to the API layer. Empty/None stays as-is
+    # so the front-end can tell an unset credential apart from a stored one.
+    if value is None:
+        return None
+    if _normalize_text(value) == "":
+        return value
+    return CREDENTIAL_MASK
+
+
+def _to_config_item(
+    system_config: SystemApiConfig,
+    detail_config: ErpStockSyncConfig,
+    *,
+    mask: bool = True,
+) -> ErpStockSyncConfigItem:
     return ErpStockSyncConfigItem(
         id=system_config.id,
         config_type=system_config.config_type,
@@ -99,9 +124,9 @@ def _to_config_item(system_config: SystemApiConfig, detail_config: ErpStockSyncC
         login_url=detail_config.login_url,
         stock_url=detail_config.stock_url,
         account=detail_config.account,
-        password=detail_config.password,
+        password=_mask_secret(detail_config.password) if mask else detail_config.password,
         captcha_account=detail_config.captcha_account,
-        captcha_password=detail_config.captcha_password,
+        captcha_password=_mask_secret(detail_config.captcha_password) if mask else detail_config.captcha_password,
     )
 
 
@@ -215,7 +240,12 @@ def list_enabled_erp_stock_sync_configs(db: Session) -> list[ErpStockSyncConfigI
     return [_to_config_item(system_config, detail_config) for system_config, detail_config in rows]
 
 
-def get_erp_stock_sync_config(db: Session, config_id: int) -> ErpStockSyncConfigItem | None:
+def get_erp_stock_sync_config(
+    db: Session,
+    config_id: int,
+    *,
+    mask: bool = True,
+) -> ErpStockSyncConfigItem | None:
     row = (
         db.query(SystemApiConfig, ErpStockSyncConfig)
         .join(ErpStockSyncConfig, ErpStockSyncConfig.config_id == SystemApiConfig.id)
@@ -227,7 +257,7 @@ def get_erp_stock_sync_config(db: Session, config_id: int) -> ErpStockSyncConfig
     )
     if row is None:
         return None
-    return _to_config_item(row[0], row[1])
+    return _to_config_item(row[0], row[1], mask=mask)
 
 
 def create_erp_stock_sync_config(
@@ -582,6 +612,7 @@ def _add_inventory_txn(
             stock_id=stock.id,
             country=stock.country,
             warehouse_region=stock.warehouse_region,
+            external_warehouse_name=stock.external_warehouse_name or "",
             product_code=stock.product_code,
             color=stock.color,
             change_type="ADJUST",
@@ -652,6 +683,94 @@ def _find_unique_inventory_stock(
     return rows
 
 
+def _find_inventory_stock_by_external_warehouse(
+    db: Session,
+    *,
+    sku: str,
+    warehouse_region: str,
+    external_warehouse_name: str,
+) -> InventoryStock | None:
+    normalized_external_warehouse_name = _normalize_text(external_warehouse_name)
+    return (
+        db.query(InventoryStock)
+        .filter(
+            InventoryStock.product_code == sku,
+            InventoryStock.warehouse_region == warehouse_region,
+            InventoryStock.external_warehouse_name == normalized_external_warehouse_name,
+        )
+        .order_by(InventoryStock.id.asc())
+        .first()
+    )
+
+
+def _create_inventory_stock_for_external_warehouse(
+    db: Session,
+    *,
+    template_stock: InventoryStock,
+    external_warehouse_name: str,
+) -> InventoryStock:
+    stock = InventoryStock(
+        product_code=template_stock.product_code,
+        color=template_stock.color,
+        country=template_stock.country,
+        warehouse_region=template_stock.warehouse_region,
+        external_warehouse_name=_normalize_text(external_warehouse_name),
+        current_qty=0,
+        in_transit_qty=0,
+        remark=template_stock.remark,
+    )
+    db.add(stock)
+    db.flush()
+    return stock
+
+
+def _find_or_create_inventory_stock_for_sync(
+    db: Session,
+    *,
+    sku: str,
+    warehouse_region: str,
+    external_warehouse_name: str,
+) -> tuple[InventoryStock | None, str | None]:
+    normalized_external_warehouse_name = _normalize_text(external_warehouse_name)
+    if normalized_external_warehouse_name:
+        exact_stock = _find_inventory_stock_by_external_warehouse(
+            db,
+            sku=sku,
+            warehouse_region=warehouse_region,
+            external_warehouse_name=normalized_external_warehouse_name,
+        )
+        if exact_stock is not None:
+            return exact_stock, None
+
+    stocks = _find_unique_inventory_stock(
+        db,
+        sku=sku,
+        warehouse_region=warehouse_region,
+    )
+    if not stocks:
+        return None, "库存管理中不存在该 SKU + ERP仓库地区 的记录"
+
+    if not normalized_external_warehouse_name:
+        if len(stocks) == 1:
+            return stocks[0], None
+        return None, "外部仓区为空，且库存中存在多条同 SKU + ERP仓库地区 的记录，无法唯一匹配"
+
+    empty_external_stocks = [stock for stock in stocks if not _normalize_text(stock.external_warehouse_name)]
+    if len(empty_external_stocks) == 1:
+        return _create_inventory_stock_for_external_warehouse(
+            db,
+            template_stock=empty_external_stocks[0],
+            external_warehouse_name=normalized_external_warehouse_name,
+        ), None
+    if len(stocks) == 1:
+        return _create_inventory_stock_for_external_warehouse(
+            db,
+            template_stock=stocks[0],
+            external_warehouse_name=normalized_external_warehouse_name,
+        ), None
+
+    return None, "库存管理中存在多条同 SKU + ERP仓库地区 的记录，且无法确定用于复制的新库存模板"
+
 def execute_erp_stock_sync(
     db: Session,
     *,
@@ -660,7 +779,7 @@ def execute_erp_stock_sync(
     operator_id: int | None = None,
     operator_name: str | None = None,
 ) -> ErpStockSyncJobItem:
-    config = get_erp_stock_sync_config(db, config_id)
+    config = get_erp_stock_sync_config(db, config_id, mask=False)
     if config is None:
         raise ValueError("ERP_STOCK_SYNC_CONFIG_NOT_FOUND")
     captcha_account, captcha_password = _resolve_captcha_credentials(db)
@@ -678,9 +797,23 @@ def execute_erp_stock_sync(
     )
 
     try:
-        records = asyncio.run(fetch_erp_inventory_records(config))
         mappings, _ = list_erp_stock_sync_mappings(db, config_id)
         enabled_mappings = [item for item in mappings if item.status == 1]
+        enabled_warehouse_names = {
+            _normalize_text(item.external_warehouse_name)
+            for item in enabled_mappings
+            if _normalize_text(item.external_warehouse_name)
+        }
+
+        records = asyncio.run(
+            asyncio.wait_for(
+                fetch_erp_inventory_records(
+                    config,
+                    warehouse_names=enabled_warehouse_names if enabled_warehouse_names else None,
+                ),
+                timeout=180,
+            )
+        )
 
         total_rows = len(records)
         matched_rows = 0
@@ -727,67 +860,56 @@ def execute_erp_stock_sync(
                 continue
 
             for mapping in candidate_mappings:
-                stocks = _find_unique_inventory_stock(
+                stock, stock_error = _find_or_create_inventory_stock_for_sync(
                     db,
                     sku=record.sku,
                     warehouse_region=mapping.internal_warehouse_region,
+                    external_warehouse_name=record.warehouse_name,
                 )
-                if not stocks:
+                if stock is None:
                     _add_job_detail(
                         db,
                         job_id=job.id,
                         record=record,
                         result_status="FAILED",
-                        failure_reason="库存管理中不存在该 SKU + ERP仓库地区 的记录",
+                        failure_reason=stock_error or "库存同步匹配库存失败",
                         internal_warehouse_region=mapping.internal_warehouse_region,
                     )
                     continue
 
-                if len(stocks) > 1:
-                    _add_job_detail(
+                matched_mapping_count += 1
+                before_qty = int(stock.current_qty or 0)
+                after_qty = int(record.available_qty or 0)
+                before_in_transit_qty = int(getattr(stock, "in_transit_qty", 0) or 0)
+                after_in_transit_qty = int(record.in_transit_qty or 0)
+                stock.in_transit_qty = after_in_transit_qty
+                if before_qty != after_qty:
+                    stock.current_qty = after_qty
+                    _add_inventory_txn(
                         db,
-                        job_id=job.id,
-                        record=record,
-                        result_status="FAILED",
-                        failure_reason="库存管理中存在多条相同 SKU + ERP仓库地区 的记录，无法唯一匹配",
-                        internal_warehouse_region=mapping.internal_warehouse_region,
-                    )
-                    continue
-
-                matched_mapping_count += len(stocks)
-                for stock in stocks:
-                    before_qty = int(stock.current_qty or 0)
-                    after_qty = int(record.available_qty or 0)
-                    before_in_transit_qty = int(getattr(stock, "in_transit_qty", 0) or 0)
-                    after_in_transit_qty = int(record.in_transit_qty or 0)
-                    stock.in_transit_qty = after_in_transit_qty
-                    if before_qty != after_qty:
-                        stock.current_qty = after_qty
-                        _add_inventory_txn(
-                            db,
-                            stock=stock,
-                            change_qty=after_qty - before_qty,
-                            before_qty=before_qty,
-                            after_qty=after_qty,
-                            operator_id=operator_id,
-                            operator_name=operator_name,
-                            provider_name=config.provider_name,
-                        )
-                        updated_rows += 1
-                        updated_for_record += 1
-                    elif before_in_transit_qty != after_in_transit_qty:
-                        updated_rows += 1
-                        updated_for_record += 1
-
-                    _add_job_detail(
-                        db,
-                        job_id=job.id,
-                        record=record,
-                        result_status="SUCCESS",
-                        internal_warehouse_region=mapping.internal_warehouse_region,
+                        stock=stock,
+                        change_qty=after_qty - before_qty,
                         before_qty=before_qty,
                         after_qty=after_qty,
+                        operator_id=operator_id,
+                        operator_name=operator_name,
+                        provider_name=config.provider_name,
                     )
+                    updated_rows += 1
+                    updated_for_record += 1
+                elif before_in_transit_qty != after_in_transit_qty:
+                    updated_rows += 1
+                    updated_for_record += 1
+
+                _add_job_detail(
+                    db,
+                    job_id=job.id,
+                    record=record,
+                    result_status="SUCCESS",
+                    internal_warehouse_region=mapping.internal_warehouse_region,
+                    before_qty=before_qty,
+                    after_qty=after_qty,
+                )
 
             if matched_mapping_count == 0:
                 failed_rows += 1
@@ -832,7 +954,11 @@ def execute_erp_stock_sync(
     return _to_job_item(refreshed_job, config.provider_name)
 
 
-async def fetch_erp_inventory_records(config: ErpStockSyncConfigItem) -> list[ExternalInventoryRecord]:
+async def fetch_erp_inventory_records(
+    config: ErpStockSyncConfigItem,
+    *,
+    warehouse_names: set[str] | None = None,
+) -> list[ExternalInventoryRecord]:
     if config.provider_code == TOPWMS_PROVIDER_CODE:
         adapter = TopWmsStockAdapter(config=config)
     elif config.provider_code == ANTCOOR_PROVIDER_CODE:
@@ -845,7 +971,7 @@ async def fetch_erp_inventory_records(config: ErpStockSyncConfigItem) -> list[Ex
         adapter = QianyiErpStockAdapter(config=config)
     else:
         raise ValueError(f"暂不支持的ERP类型: {config.provider_code}")
-    return await adapter.fetch_inventory()
+    return await adapter.fetch_inventory(warehouse_names=warehouse_names)
 
 
 def _resolve_captcha_credentials(db: Session) -> tuple[str | None, str | None]:
@@ -859,7 +985,7 @@ class AntCoorStockAdapter:
     def __init__(self, *, config: ErpStockSyncConfigItem):
         self.config = config
 
-    async def fetch_inventory(self) -> list[ExternalInventoryRecord]:
+    async def fetch_inventory(self, warehouse_names: set[str] | None = None) -> list[ExternalInventoryRecord]:
         async with async_playwright() as playwright:
             browser = await playwright.chromium.launch(
                 headless=True,
@@ -911,7 +1037,7 @@ class AntCoorStockAdapter:
     async def _login(self, page):
         await page.goto(self.config.login_url, wait_until="domcontentloaded")
         await page.wait_for_selector("input.login-input, input[type='password']", timeout=15000)
-        captcha_input = page.locator('input.login-input.code, input[placeholder*="验证码"]').first
+        captcha_input = page.locator('input.login-input.code, input[class*="code"]').first
         has_captcha = await captcha_input.count() > 0
         if not has_captcha:
             await self._submit_login(page, captcha_code=None)
@@ -935,14 +1061,14 @@ class AntCoorStockAdapter:
                 await self._refresh_captcha(page)
                 await page.wait_for_timeout(1000)
                 continue
-            raise RuntimeError("羚羊ERP 登录失败，请检查账号密码")
+            raise RuntimeError("羚羊ERP 登录失败，请检查账号、密码或验证码配置")
 
         points = self._check_captcha_points(captcha_account, captcha_password)
         if points == 0:
             raise RuntimeError("冰拓打码平台点数已用尽，请充值后重试")
         if points is not None and points > 0:
             raise RuntimeError(f"验证码连续识别失败，冰拓剩余点数: {points}")
-        raise RuntimeError("验证码连续识别失败，请检查冰拓打码账号、密码或验证码类型")
+        raise RuntimeError("验证码连续识别失败，且无法查询冰拓打码平台剩余点数")
 
     async def _submit_login(self, page, *, captcha_code: str | None) -> str:
         account_input = page.locator('input.login-input:not([type="password"]):not(.code), input[placeholder*="账号"], input[type="text"]').first
@@ -950,7 +1076,7 @@ class AntCoorStockAdapter:
         await account_input.fill(self.config.account)
         await password_input.fill(self.config.password)
         if captcha_code is not None:
-            captcha_input = page.locator('input.login-input.code, input[placeholder*="验证码"]').first
+            captcha_input = page.locator('input.login-input.code, input[class*="code"]').first
             await captcha_input.fill(captcha_code)
 
         login_button = page.locator('button:has-text("登录"), input[type="submit"]').first
@@ -967,7 +1093,7 @@ class AntCoorStockAdapter:
 
         error_message = await self._get_login_error(page)
         lowered = error_message.lower()
-        if any(token in lowered for token in ("验证码", "captcha", "图形码", "code", "错误")):
+        if any(token in lowered for token in ("captcha", "code", "error")):
             return "captcha"
         return "failed"
 
@@ -996,7 +1122,7 @@ class AntCoorStockAdapter:
                 return str(captcha_path)
             except Exception:  # noqa: BLE001
                 continue
-        raise RuntimeError("未找到羚羊ERP验证码图片")
+        raise RuntimeError("未能在羚羊ERP登录页找到验证码图片")
 
     async def _refresh_captcha(self, page):
         selectors = [
@@ -1024,17 +1150,23 @@ class AntCoorStockAdapter:
     def _recognize_captcha(self, img_path: str, account: str, password: str, captcha_type: int = 1001) -> str:
         with open(img_path, "rb") as file_handle:
             captcha_data = base64.b64encode(file_handle.read())
-        response = requests.post(
-            BINGTOP_CAPTCHA_API_URL,
-            data={
-                "username": account,
-                "password": password,
-                "captchaData": captcha_data,
-                "captchaType": captcha_type,
-            },
-            timeout=60,
-        )
-        data = response.json()
+        try:
+            response = requests.post(
+                BINGTOP_CAPTCHA_API_URL,
+                data={
+                    "username": account,
+                    "password": password,
+                    "captchaData": captcha_data,
+                    "captchaType": captcha_type,
+                },
+                timeout=30,
+            )
+        except requests.RequestException as exc:
+            raise RuntimeError(f"请求冰拓打码平台失败: {exc}") from exc
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise RuntimeError("冰拓打码平台返回的响应无法解析为JSON") from exc
         if data.get("code") == 0:
             return _normalize_text(data.get("data", {}).get("recognition"))
         return ""
@@ -1121,7 +1253,7 @@ class BorurioStockAdapter:
     def __init__(self, *, config: ErpStockSyncConfigItem):
         self.config = config
 
-    async def fetch_inventory(self) -> list[ExternalInventoryRecord]:
+    async def fetch_inventory(self, warehouse_names: set[str] | None = None) -> list[ExternalInventoryRecord]:
         async with async_playwright() as playwright:
             browser = await playwright.chromium.launch(
                 headless=True,
@@ -1149,7 +1281,7 @@ class BorurioStockAdapter:
         if await self._needs_login(page):
             success = await self._login(page, context=None)
             if not success:
-                raise RuntimeError("Borurio OMS 登录失败，请检查账号密码")
+                raise RuntimeError("Borurio OMS 登录失败，请检查账号和密码配置")
             await page.goto(self.config.stock_url, wait_until="domcontentloaded")
             await page.wait_for_timeout(2000)
 
@@ -1184,7 +1316,7 @@ class BorurioStockAdapter:
 
         account_selectors = [
             'input[placeholder*="账号"]',
-            'input[placeholder*="用户名"]',
+            'input[name*="user" i]',
             'input[placeholder*="手机"]',
             'input[name="username"]',
             'input[type="text"]',
@@ -1201,7 +1333,7 @@ class BorurioStockAdapter:
             except Exception:  # noqa: BLE001
                 continue
         if not filled:
-            raise RuntimeError("未找到 Borurio OMS 登录账号输入框")
+            raise RuntimeError("未能在 Borurio OMS 登录页找到账号输入框")
 
         password_input = page.locator('input[type="password"]').first
         await password_input.fill(self.config.password)
@@ -1224,7 +1356,7 @@ class BorurioStockAdapter:
             except Exception:  # noqa: BLE001
                 continue
         if not clicked:
-            raise RuntimeError("未找到 Borurio OMS 登录按钮")
+            raise RuntimeError("未能在 Borurio OMS 登录页找到登录按钮")
 
         try:
             await page.wait_for_url(lambda url: "login" not in url.lower(), timeout=15000)
@@ -1276,14 +1408,46 @@ class BorurioStockAdapter:
 
 
 class BigSellerStockAdapter:
+    class AuthRequiredError(RuntimeError):
+        pass
+
     def __init__(self, *, config: ErpStockSyncConfigItem):
         self.config = config
         self._auth_state_path = Path(tempfile.gettempdir()) / "auth_bigseller.json"
+        self._headless = _normalize_text(
+            os.getenv("ERP_STOCK_SYNC_BIGSELLER_HEADLESS", "true")
+        ).lower() not in {"0", "false", "no", "off"}
 
-    async def fetch_inventory(self) -> list[ExternalInventoryRecord]:
+    async def _goto_bigseller(self, page, url: str) -> None:
+        # BigSeller login pages are SSR pages with many preload scripts.
+        # Waiting for DOMContentLoaded can stall on slow CDN assets, so we
+        # only wait for the navigation commit and then wait for the form.
+        await page.goto(url, wait_until="commit", timeout=60000)
+
+    async def _safe_locator_count(self, page, locator, *, retries: int = 3, delay_ms: int = 200) -> int:
+        for attempt in range(retries):
+            try:
+                return await locator.count()
+            except Exception as exc:  # noqa: BLE001
+                message = str(exc).lower()
+                if "execution context was destroyed" not in message and "most likely because of a navigation" not in message:
+                    raise
+                if attempt == retries - 1:
+                    return 0
+                await page.wait_for_timeout(delay_ms)
+        return 0
+
+    async def _locator_exists(self, page, selector: str, *, timeout: int = 1200) -> bool:
+        try:
+            await page.wait_for_selector(selector, state="attached", timeout=timeout)
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    async def fetch_inventory(self, warehouse_names: set[str] | None = None) -> list[ExternalInventoryRecord]:
         async with async_playwright() as playwright:
             browser = await playwright.chromium.launch(
-                headless=True,
+                headless=self._headless,
                 args=["--disable-blink-features=AutomationControlled", "--no-sandbox"],
             )
             context_kwargs = dict(
@@ -1296,16 +1460,194 @@ class BigSellerStockAdapter:
             )
             if self._auth_state_path.exists():
                 context_kwargs["storage_state"] = str(self._auth_state_path)
-            context = await browser.new_context(
-                **context_kwargs,
-            )
+            context = await browser.new_context(**context_kwargs)
             page = await context.new_page()
             try:
-                await self._open_inventory(page, context)
-                return await self._read_inventory_v2(page)
+                await self._goto_bigseller(page, self.config.stock_url)
+                await page.wait_for_timeout(2000)
+                if await self._needs_login(page):
+                    await self._login(page, context)
+                    await self._goto_bigseller(page, self.config.stock_url)
+                    await page.wait_for_timeout(2000)
+                try:
+                    return await self._fetch_inventory_by_api(page, warehouse_names=warehouse_names)
+                except self.AuthRequiredError:
+                    if self._auth_state_path.exists():
+                        self._auth_state_path.unlink()
+                    await self._login(page, context)
+                    await self._goto_bigseller(page, self.config.stock_url)
+                    await page.wait_for_timeout(2000)
+                    return await self._fetch_inventory_by_api(page, warehouse_names=warehouse_names)
             finally:
                 await context.close()
                 await browser.close()
+
+    async def _fetch_inventory_by_api(
+        self,
+        page,
+        *,
+        warehouse_names: set[str] | None = None,
+    ) -> list[ExternalInventoryRecord]:
+        warehouses = await self._fetch_warehouse_rows(page)
+        selected_warehouses = self._select_warehouses(warehouses, warehouse_names)
+        if warehouse_names and not selected_warehouses:
+            requested = ", ".join(sorted(warehouse_names))
+            raise RuntimeError(f"BigSeller 未找到匹配的外部仓区: {requested}")
+
+        result: list[ExternalInventoryRecord] = []
+        seen: set[tuple[str, str]] = set()
+        for warehouse in selected_warehouses:
+            rows = await self._fetch_inventory_rows(
+                page,
+                warehouse_id=warehouse["id"],
+                warehouse_name=warehouse["name"],
+            )
+            for record in rows:
+                key = (record.sku, record.warehouse_name)
+                if key in seen:
+                    continue
+                seen.add(key)
+                result.append(record)
+        return result
+
+    async def _fetch_warehouse_rows(self, page) -> list[dict]:
+        payload = await self._fetch_bigseller_json(
+            page,
+            "https://www.bigseller.pro/api/v1/warehouse/pageList.json",
+            method="POST",
+            body={"orderBy": "", "desc": ""},
+        )
+        data = payload.get("json") or {}
+        if payload.get("status") in {401, 403} or data.get("code") == 2001:
+            raise self.AuthRequiredError("BigSeller login state expired")
+        if data.get("code") != 0:
+            raise RuntimeError(_normalize_text(data.get("msg")) or "BigSeller 仓库列表获取失败")
+        rows = (((data.get("data") or {}).get("rows") or []))
+        result: list[dict] = []
+        for row in rows:
+            warehouse_id = row.get("id")
+            warehouse_name = _normalize_text(row.get("name"))
+            if warehouse_id is None or not warehouse_name:
+                continue
+            result.append({"id": int(warehouse_id), "name": warehouse_name})
+        return result
+
+    def _select_warehouses(
+        self,
+        warehouses: list[dict],
+        warehouse_names: set[str] | None,
+    ) -> list[dict]:
+        if not warehouse_names:
+            return warehouses
+        normalized_targets = {_normalize_text(name) for name in warehouse_names if _normalize_text(name)}
+        if not normalized_targets:
+            return warehouses
+        return [item for item in warehouses if _normalize_text(item.get("name")) in normalized_targets]
+
+    async def _fetch_inventory_rows(
+        self,
+        page,
+        *,
+        warehouse_id: int,
+        warehouse_name: str,
+    ) -> list[ExternalInventoryRecord]:
+        result: list[ExternalInventoryRecord] = []
+        page_no = 1
+        total_page = 1
+
+        while page_no <= total_page:
+            payload = await self._fetch_bigseller_json(
+                page,
+                "https://www.bigseller.pro/api/v1/inventory/pageList.json",
+                method="POST",
+                body={
+                    "pageNo": str(page_no),
+                    "pageSize": "500",
+                    "searchType": "skuName",
+                    "searchContent": "",
+                    "inquireType": "0",
+                    "stockStatus": "",
+                    "isGroup": "",
+                    "orderBy": "",
+                    "desc": "",
+                    "fullCid": "",
+                    "queryDistribution": "1",
+                    "saleState": "",
+                    "zoneId": "",
+                    "openFlag": "false",
+                    "hideZeroInventorySku": "0",
+                    "warehouseIds": str(warehouse_id),
+                },
+            )
+            data = payload.get("json") or {}
+            if payload.get("status") in {401, 403} or data.get("code") == 2001:
+                raise self.AuthRequiredError("BigSeller login state expired")
+            if data.get("code") != 0:
+                raise RuntimeError(_normalize_text(data.get("msg")) or f"BigSeller 库存列表获取失败: {warehouse_name}")
+
+            page_data = (data.get("data") or {}).get("page") or {}
+            try:
+                total_page = int(page_data.get("totalPage") or 1)
+            except Exception:  # noqa: BLE001
+                total_page = 1
+            rows = page_data.get("rows") or []
+            for row in rows:
+                sku = _normalize_text(row.get("sku"))
+                if not sku:
+                    continue
+                available_qty = self._parse_int(row.get("available"))
+                if available_qty is None:
+                    continue
+                result.append(
+                    ExternalInventoryRecord(
+                        sku=sku,
+                        warehouse_name=warehouse_name,
+                        available_qty=available_qty,
+                        product_name=_normalize_text(row.get("title")) or None,
+                        in_transit_qty=0,
+                    )
+                )
+            if not rows:
+                break
+            page_no += 1
+
+        return result
+
+    async def _fetch_bigseller_json(
+        self,
+        page,
+        url: str,
+        *,
+        method: str = "GET",
+        body: dict[str, str] | None = None,
+    ) -> dict:
+        parsed_url = urlparse(url)
+        origin = f"{parsed_url.scheme}://{parsed_url.netloc}"
+        headers = {
+            "accept": "application/json, text/plain, */*",
+            "origin": origin,
+            "referer": page.url or self.config.stock_url,
+            "x-requested-with": "XMLHttpRequest",
+        }
+        request_kwargs = {
+            "method": method,
+            "headers": headers,
+        }
+        if method.upper() == "POST":
+            request_kwargs["form"] = body or {}
+
+        response = await page.context.request.fetch(url, **request_kwargs)
+        text = await response.text()
+        try:
+            parsed_json = json.loads(text)
+        except json.JSONDecodeError:
+            parsed_json = None
+        return {
+            "status": response.status,
+            "ok": response.ok,
+            "text": text,
+            "json": parsed_json,
+        }
 
 
     async def _open_inventory(self, page, context):
@@ -1426,7 +1768,7 @@ class BigSellerStockAdapter:
                 ],
             )
             if single_sku_btn is None:
-                raise RuntimeError("BigSeller 页面未找到“单个SKU”页签")
+                raise RuntimeError("未能在 BigSeller 页面找到“单个SKU”查询入口")
             await self._click_with_retry(page, single_sku_btn, timeout=10000)
 
         await page.wait_for_timeout(1000)
@@ -1520,8 +1862,8 @@ class BigSellerStockAdapter:
     async def _needs_login(self, page) -> bool:
         if "login" in page.url.lower():
             return True
-        login_inputs = page.locator('input[type="text"], input[type="password"]')
-        if await login_inputs.count() > 0:
+        if await self._locator_exists(page, 'input[type="text"], input[type="password"]', timeout=1200):
+            login_inputs = page.locator('input[type="text"], input[type="password"]')
             try:
                 await login_inputs.first.wait_for(state="visible", timeout=1200)
                 return True
@@ -1536,9 +1878,16 @@ class BigSellerStockAdapter:
             raise RuntimeError("BigSeller 需要先在系统设置中配置冰拓打码平台账号")
 
         for attempt in range(1, ANTCOOR_MAX_CAPTCHA_RETRY + 1):
-            await page.goto(self.config.login_url, wait_until="domcontentloaded")
+            await self._goto_bigseller(page, self.config.login_url)
             await page.wait_for_timeout(1500)
-            await page.wait_for_selector('input[type="text"], input[type="password"]', timeout=15000)
+            await page.wait_for_selector(
+                'input[name="account"], input[name="password"], input[type="text"], input[type="password"]',
+                timeout=15000,
+            )
+            try:
+                await page.wait_for_selector("img.comb-code-img, button.comb-code", timeout=10000)
+            except Exception:  # noqa: BLE001
+                pass
 
             captcha_path = await self._capture_captcha(page, attempt)
             captcha_code = self._recognize_captcha(captcha_path, captcha_account, captcha_password, captcha_type=1003)
@@ -1550,19 +1899,19 @@ class BigSellerStockAdapter:
                 return
             if result == "captcha":
                 continue
-            raise RuntimeError("BigSeller 登录失败，请检查账号密码")
+            raise RuntimeError("BigSeller 登录失败，请检查账号、密码或验证码配置")
 
         points = self._check_captcha_points(captcha_account, captcha_password)
         if points == 0:
             raise RuntimeError("冰拓打码平台点数已用尽，请充值后重试")
         if points is not None and points > 0:
             raise RuntimeError(f"BigSeller 验证码连续识别失败，冰拓剩余点数: {points}")
-        raise RuntimeError("BigSeller 验证码连续识别失败，请检查冰拓账号或验证码类型")
+        raise RuntimeError("BigSeller 验证码连续识别失败，且无法查询冰拓打码平台剩余点数")
 
     async def _try_login_once(self, page, context, captcha_code: str) -> str:
         account_selectors = [
             'input[placeholder*="账号"]',
-            'input[placeholder*="用户名"]',
+            'input[name*="user" i]',
             'input[placeholder*="邮箱"]',
             'input[type="text"]',
             'input[name="username"]',
@@ -1571,7 +1920,7 @@ class BigSellerStockAdapter:
         account_filled = False
         for selector in account_selectors:
             locator = page.locator(selector).first
-            if await locator.count() == 0:
+            if await self._safe_locator_count(page, locator) == 0:
                 continue
             try:
                 await locator.click(click_count=3)
@@ -1584,27 +1933,27 @@ class BigSellerStockAdapter:
             return "failed"
 
         password_input = page.locator('input[type="password"]').first
-        if await password_input.count() == 0:
+        if await self._safe_locator_count(page, password_input) == 0:
             return "failed"
         await password_input.click(click_count=3)
         await password_input.fill(self.config.password)
 
         for selector in [
-            'input[placeholder*="验证码"]',
+            'input[class*="code" i]',
             'input[placeholder*="图形"]',
             'input[name="captcha"]',
             'input[name="validCode"]',
             'input[name="kaptcha"]',
         ]:
             locator = page.locator(selector).first
-            if await locator.count() == 0:
+            if await self._safe_locator_count(page, locator) == 0:
                 continue
             await locator.click(click_count=3)
             await locator.fill(captcha_code)
             break
 
         checkbox = page.locator('input.el-checkbox__original').first
-        if await checkbox.count() > 0:
+        if await self._safe_locator_count(page, checkbox) > 0:
             try:
                 if not await checkbox.is_checked():
                     await page.locator(".el-checkbox__inner").first.click()
@@ -1615,7 +1964,7 @@ class BigSellerStockAdapter:
         login_button = page.locator(
             'button:has-text("登录"), input[type="submit"], button[type="submit"], .login-btn, .btn-login'
         ).first
-        if await login_button.count() == 0:
+        if await self._safe_locator_count(page, login_button) == 0:
             return "failed"
         await login_button.click()
 
@@ -1626,7 +1975,7 @@ class BigSellerStockAdapter:
             await page.wait_for_timeout(100)
 
         error_message = await self._read_login_error_message(page)
-        if any(token in error_message for token in ["图形验证码错误", "验证码", "captcha", "错误", "不正确"]):
+        if any(token in error_message.lower() for token in ["captcha", "code", "error"]):
             return "captcha"
         return "failed"
 
@@ -1635,6 +1984,11 @@ class BigSellerStockAdapter:
         debug_dir.mkdir(parents=True, exist_ok=True)
         captcha_path = debug_dir / f"bigseller_captcha_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}_{attempt}.png"
         selectors = [
+            "button.comb-code",
+            ".comb-code",
+            "button[aria-label*='验证码']",
+            "button[aria-label*='图形验证码']",
+            "button.comb-code img.comb-code-img",
             "img.comb-code-img",
             "img.captcha",
             "img[src*='captcha']",
@@ -1648,14 +2002,30 @@ class BigSellerStockAdapter:
         ]
         for selector in selectors:
             locator = page.locator(selector).first
-            if await locator.count() == 0:
+            if await self._safe_locator_count(page, locator) == 0:
                 continue
             try:
+                await locator.wait_for(state="visible", timeout=3000)
                 await locator.screenshot(path=str(captcha_path))
                 return str(captcha_path)
             except Exception:  # noqa: BLE001
                 continue
-        raise RuntimeError("未找到 BigSeller 验证码图片")
+        try:
+            button = page.locator("button.comb-code").first
+            if await self._safe_locator_count(page, button) > 0:
+                await button.wait_for(state="visible", timeout=3000)
+                await button.screenshot(path=str(captcha_path))
+                return str(captcha_path)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            page_html = await page.content()
+            debug_html_path = debug_dir / f"bigseller_login_debug_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}_{attempt}.html"
+            debug_html_path.write_text(page_html, encoding="utf-8")
+        except Exception:  # noqa: BLE001
+            debug_html_path = None
+        debug_hint = f"；调试页已保存到 {debug_html_path}" if debug_html_path else ""
+        raise RuntimeError(f"BigSeller 验证码图片未找到，无法继续登录{debug_hint}")
 
     async def _read_login_error_message(self, page) -> str:
         selectors = [
@@ -1672,7 +2042,7 @@ class BigSellerStockAdapter:
         messages: list[str] = []
         for selector in selectors:
             locator = page.locator(selector)
-            count = await locator.count()
+            count = await self._safe_locator_count(page, locator)
             for index in range(min(count, 5)):
                 try:
                     text = _normalize_text(await locator.nth(index).inner_text(timeout=1000))
@@ -1839,7 +2209,7 @@ class BigSellerStockAdapter:
             return
 
         for _ in range(12):
-            next_button = modal.locator('button.ant-btn.ant-btn-primary:has-text("下一条")').first
+            next_button = modal.locator('button.ant-btn.ant-btn-primary').last
             if await next_button.count() == 0:
                 break
             try:
@@ -1848,7 +2218,7 @@ class BigSellerStockAdapter:
             except Exception:  # noqa: BLE001
                 break
 
-        close_button = modal.locator('button.ant-btn.ant-btn-default:has-text("关 闭"), button.ant-btn.ant-btn-default:has-text("关闭")').first
+                close_button = modal.locator('button.ant-btn.ant-btn-default, button.ant-btn.ant-btn-primary').first
         if await close_button.count() > 0:
             try:
                 await close_button.click(timeout=2000)
@@ -1863,7 +2233,7 @@ class BigSellerStockAdapter:
             ".ant-modal-close",
             'button[aria-label="Close"]',
             'button:has-text("关闭")',
-            'button:has-text("知道了")',
+            'button.ant-btn-primary',
             'button:has-text("取消")',
             'button:has-text("Skip")',
         ]
@@ -2252,8 +2622,9 @@ class BigSellerStockAdapter:
 class QianyiErpStockAdapter:
     def __init__(self, *, config: ErpStockSyncConfigItem):
         self.config = config
+        self._last_login_error = ""
 
-    async def fetch_inventory(self) -> list[ExternalInventoryRecord]:
+    async def fetch_inventory(self, warehouse_names: set[str] | None = None) -> list[ExternalInventoryRecord]:
         async with async_playwright() as playwright:
             browser = await playwright.chromium.launch(
                 headless=True,
@@ -2295,7 +2666,7 @@ class QianyiErpStockAdapter:
         if "login" in page.url.lower():
             return True
         expired = page.locator(
-            'p:has-text("登录状态已过期"), div:has-text("请重新登录"), .session-expired, div:has-text("登录已过期")'
+            '.session-expired, [class*="expired" i]'
         ).first
         if await expired.count() > 0:
             return True
@@ -2321,7 +2692,7 @@ class QianyiErpStockAdapter:
             result = await self._try_login_once(page, context, "")
             if result == "success":
                 return
-            raise RuntimeError("千易ERP 登录失败，请检查账号密码")
+            raise RuntimeError(await self._build_login_failed_message(page, "登录后仍停留在登录页"))
 
         if not captcha_account or not captcha_password:
             raise RuntimeError("千易ERP 需要先在系统设置中配置冰拓打码平台账号")
@@ -2341,14 +2712,13 @@ class QianyiErpStockAdapter:
                 await self._refresh_captcha(page)
                 await page.wait_for_timeout(1000)
                 continue
-            raise RuntimeError("千易ERP 登录失败，请检查账号密码")
 
         points = self._check_captcha_points(captcha_account, captcha_password)
         if points == 0:
             raise RuntimeError("冰拓打码平台点数已用尽，请充值后重试")
         if points is not None and points > 0:
             raise RuntimeError(f"千易ERP 验证码连续识别失败，冰拓剩余点数: {points}")
-        raise RuntimeError("千易ERP 验证码连续识别失败，请检查冰拓账号或验证码类型")
+        raise RuntimeError(await self._build_login_failed_message(page, "验证码多次提交后仍未登录成功，且无法查询冰拓剩余点数"))
 
     async def _has_captcha(self, page) -> bool:
         selectors = [
@@ -2369,9 +2739,11 @@ class QianyiErpStockAdapter:
         return False
 
     async def _try_login_once(self, page, context, captcha_code: str) -> str:
+        self._last_login_error = ""
+        account_filled = False
         for selector in [
             'input[placeholder*="账号"]',
-            'input[placeholder*="用户名"]',
+            'input[name*="user" i]',
             'input[placeholder*="手机"]',
             'input[name="username"]',
             'input[name="account"]',
@@ -2381,14 +2753,22 @@ class QianyiErpStockAdapter:
             if await locator.count() == 0:
                 continue
             await locator.fill(self.config.account)
+            account_filled = True
             break
+        if not account_filled:
+            self._last_login_error = "未找到账号输入框"
+            return "failed"
 
         password_input = page.locator('input[type="password"]').first
+        if await password_input.count() == 0:
+            self._last_login_error = "未找到密码输入框"
+            return "failed"
         await password_input.fill(self.config.password)
 
         if captcha_code:
+            captcha_filled = False
             for selector in [
-                'input[placeholder*="验证码"]',
+                'input[class*="code" i]',
                 'input[placeholder*="图形"]',
                 'input[name="captcha"]',
                 'input[name="validCode"]',
@@ -2399,8 +2779,13 @@ class QianyiErpStockAdapter:
                 if await locator.count() == 0:
                     continue
                 await locator.fill(captcha_code)
+                captcha_filled = True
                 break
+            if not captcha_filled:
+                self._last_login_error = "识别到验证码，但未找到验证码输入框"
+                return "failed"
 
+        login_clicked = False
         for selector in [
             'button:has-text("登录")',
             'button[type="submit"]',
@@ -2412,7 +2797,11 @@ class QianyiErpStockAdapter:
             if await locator.count() == 0:
                 continue
             await locator.click()
+            login_clicked = True
             break
+        if not login_clicked:
+            self._last_login_error = "未找到登录按钮"
+            return "failed"
 
         try:
             await page.wait_for_url(lambda url: "login" not in url.lower(), timeout=10000)
@@ -2428,7 +2817,7 @@ class QianyiErpStockAdapter:
 
         err_msg = ""
         error_el = page.locator(
-            '.error-msg, [class*="error"], .tips, .alert, [class*="tip"], [class*="warning"], .ant-message-notice'
+            '.login-result, .error-msg, [class*="error"], .alert, [class*="warning"], .ant-message-notice, .tips, [class*="tip"]'
         ).first
         if await error_el.count() > 0:
             try:
@@ -2436,7 +2825,8 @@ class QianyiErpStockAdapter:
             except Exception:  # noqa: BLE001
                 err_msg = ""
 
-        if any(token in err_msg for token in ["验证码", "captcha", "图形码", "错误", "不正确"]):
+        self._last_login_error = err_msg or "页面未返回明确错误"
+        if any(token in err_msg.lower() for token in ["captcha", "code", "error", "验证码", "校验码"]):
             return "captcha"
         return "failed"
 
@@ -2465,7 +2855,52 @@ class QianyiErpStockAdapter:
                 return str(captcha_path)
             except Exception:  # noqa: BLE001
                 continue
-        raise RuntimeError("未找到千易ERP验证码图片")
+        raise RuntimeError("千易ERP 未找到验证码图片")
+
+    async def _build_login_failed_message(self, page, reason: str) -> str:
+        screenshot_path, html_path = await self._save_login_debug_artifacts(page)
+        page_error = _normalize_text(self._last_login_error)
+        if page_error:
+            reason = f"{reason}；页面提示：{page_error}"
+        return (
+            f"千易ERP 登录失败：{reason}。"
+            f"当前URL: {page.url}。"
+            f"调试截图: {screenshot_path}。"
+            f"调试HTML: {html_path}"
+        )
+
+    async def _save_login_debug_artifacts(self, page) -> tuple[str, str]:
+        debug_dir = Path(tempfile.gettempdir()) / "erp_stock_sync_debug"
+        debug_dir.mkdir(parents=True, exist_ok=True)
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        screenshot_path = debug_dir / f"qianyierp_login_{timestamp}.png"
+        html_path = debug_dir / f"qianyierp_login_{timestamp}.html"
+        try:
+            await page.screenshot(path=str(screenshot_path), full_page=True)
+        except Exception:  # noqa: BLE001
+            screenshot_path.write_text("screenshot_failed", encoding="utf-8")
+        try:
+            html_content = await page.content()
+            html_content = self._redact_login_debug_html(html_content)
+            html_path.write_text(html_content, encoding="utf-8")
+        except Exception:  # noqa: BLE001
+            html_path.write_text("html_dump_failed", encoding="utf-8")
+        return str(screenshot_path), str(html_path)
+
+    def _redact_login_debug_html(self, html_content: str) -> str:
+        redacted = re.sub(
+            r'(<input\b[^>]*\btype=["\']password["\'][^>]*\bvalue=)(["\'])(.*?)(\2)',
+            r"\1\2***REDACTED***\4",
+            html_content,
+            flags=re.IGNORECASE,
+        )
+        redacted = re.sub(
+            r'(<input\b[^>]*\bid=["\']username["\'][^>]*\bvalue=)(["\'])(.*?)(\2)',
+            r"\1\2***REDACTED***\4",
+            redacted,
+            flags=re.IGNORECASE,
+        )
+        return redacted
 
     async def _refresh_captcha(self, page):
         selectors = [
@@ -2603,7 +3038,7 @@ class TopWmsStockAdapter:
     def __init__(self, *, config: ErpStockSyncConfigItem):
         self.config = config
 
-    async def fetch_inventory(self) -> list[ExternalInventoryRecord]:
+    async def fetch_inventory(self, warehouse_names: set[str] | None = None) -> list[ExternalInventoryRecord]:
         async with async_playwright() as playwright:
             browser = await playwright.chromium.launch(
                 headless=True,
@@ -2635,13 +3070,91 @@ class TopWmsStockAdapter:
             password_input = await self._find_password_input(page)
             await account_input.fill(self.config.account)
             await password_input.fill(self.config.password)
+            await self._accept_topwms_agreement(page)
             login_button = await self._find_login_button(page)
             await login_button.click()
-            await page.wait_for_timeout(1500)
-            await page.wait_for_url(lambda url: "login" not in url.lower(), timeout=15000)
+            await self._wait_for_topwms_login_result(page, account_input, password_input)
         except Exception as exc:  # noqa: BLE001
             debug_message = await self._build_login_debug_message(page, exc)
             raise RuntimeError(debug_message) from exc
+
+    async def _accept_topwms_agreement(self, page):
+        for context in self._iter_login_contexts(page):
+            if await self._click_first_unchecked_checkbox(context, page):
+                return
+
+    async def _click_first_unchecked_checkbox(self, context, page) -> bool:
+        selectors = [
+            'input[type="checkbox"]',
+            '[role="checkbox"]',
+            ".jx-checkbox input",
+            ".jx-checkbox",
+            ".jx-checkbox__input",
+            ".jx-checkbox__inner",
+            '[class*="checkbox"]',
+        ]
+        for selector in selectors:
+            locators = context.locator(selector)
+            count = await locators.count()
+            for index in range(count):
+                locator = locators.nth(index)
+                try:
+                    if not await self._is_locator_visible(locator):
+                        continue
+                    if await self._is_checkbox_checked(locator):
+                        return True
+                    await locator.click(force=True)
+                    await page.wait_for_timeout(300)
+                    return True
+                except Exception:  # noqa: BLE001
+                    continue
+        return False
+
+    async def _is_checkbox_checked(self, locator) -> bool:
+        try:
+            return await locator.is_checked()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            aria_checked = _normalize_text(await locator.get_attribute("aria-checked")).lower()
+            return aria_checked == "true"
+        except Exception:  # noqa: BLE001
+            return False
+
+    async def _wait_for_topwms_login_result(self, page, account_input, password_input):
+        await page.wait_for_timeout(1500)
+
+        if "login" not in page.url.lower():
+            return
+
+        if await self._is_topwms_login_form_visible(account_input, password_input):
+            error_message = await self._get_login_error(page)
+            if error_message:
+                raise RuntimeError(error_message)
+
+        try:
+            await page.wait_for_load_state("networkidle", timeout=5000)
+        except Exception:  # noqa: BLE001
+            pass
+
+        if "login" not in page.url.lower():
+            return
+
+        await page.goto(self.config.stock_url, wait_until="domcontentloaded")
+        await page.wait_for_timeout(1500)
+
+        if "login" in page.url.lower():
+            error_message = await self._get_login_error(page)
+            raise RuntimeError(error_message or "TopWMS 登录后仍停留在登录页")
+
+    async def _is_topwms_login_form_visible(self, account_input, password_input) -> bool:
+        for locator in (account_input, password_input):
+            try:
+                if await self._is_locator_visible(locator):
+                    return True
+            except Exception:  # noqa: BLE001
+                continue
+        return False
 
     async def _open_inventory(self, page):
         await page.goto(self.config.stock_url, wait_until="domcontentloaded")
@@ -2661,7 +3174,7 @@ class TopWmsStockAdapter:
                 return
             await dropdown.click()
             await page.wait_for_timeout(500)
-            option = page.locator('li.jx-select-dropdown__item:has-text("200条/页")').last
+            option = page.locator('li.jx-select-dropdown__item:has-text("200")').last
             if await option.count() > 0:
                 await option.click()
                 await page.wait_for_timeout(2500)
@@ -2670,13 +3183,125 @@ class TopWmsStockAdapter:
 
     async def _read_rows(self, page) -> list[ExternalInventoryRecord]:
         await page.wait_for_selector("tr.jx-table__row", timeout=15000)
-        rows = await page.locator("tr.jx-table__row").all()
         result: list[ExternalInventoryRecord] = []
-        for row in rows:
-            record = await self._parse_row(row)
-            if record is not None and record.sku:
+        seen_keys: set[tuple[str, str]] = set()
+        max_pages = 80
+
+        for _page_index in range(max_pages):
+            page_signature = await self._topwms_page_signature(page)
+            rows = await page.locator("tr.jx-table__row").all()
+            for row in rows:
+                record = await self._parse_row(row)
+                if record is None or not record.sku:
+                    continue
+                key = (record.sku, record.warehouse_name)
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
                 result.append(record)
+
+            if not await self._has_topwms_next_page(page):
+                break
+            if not await self._click_topwms_next_page(page):
+                break
+            await self._wait_for_topwms_page_change(page, page_signature)
+
         return result
+
+    async def _topwms_page_signature(self, page) -> str:
+        try:
+            texts = await page.locator("tr.jx-table__row").all_inner_texts()
+        except Exception:  # noqa: BLE001
+            return ""
+        return "\n".join(_normalize_text(text) for text in texts[:3])
+
+    async def _wait_for_topwms_page_change(self, page, previous_signature: str):
+        for _ in range(12):
+            await page.wait_for_timeout(500)
+            current_signature = await self._topwms_page_signature(page)
+            if current_signature and current_signature != previous_signature:
+                return
+        await page.wait_for_timeout(1000)
+
+    async def _has_topwms_next_page(self, page) -> bool:
+        return await page.evaluate(
+            """
+            () => {
+                function visible(el) {
+                    const rect = el.getBoundingClientRect();
+                    const style = window.getComputedStyle(el);
+                    return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
+                }
+                function disabled(el) {
+                    const target = el.querySelector('button') || el;
+                    const classText = `${el.className || ''} ${target.className || ''}`.toLowerCase();
+                    return target.disabled ||
+                        target.getAttribute('disabled') !== null ||
+                        target.getAttribute('aria-disabled') === 'true' ||
+                        classText.includes('disabled') ||
+                        classText.includes('is-disabled');
+                }
+                const selectors = [
+                    '.jx-pagination button.btn-next',
+                    '.jx-pagination .btn-next',
+                    '.jx-pagination__next',
+                    '.el-pagination button.btn-next',
+                    '.el-pagination .btn-next',
+                    '[class*="pagination"] button[class*="next"]',
+                    '[class*="pagination"] [class*="next"]',
+                    'button[aria-label*="next" i]',
+                    'button[title*="next" i]'
+                ];
+                const candidates = selectors.flatMap(selector => Array.from(document.querySelectorAll(selector)));
+                return candidates.some(el => visible(el) && !disabled(el));
+            }
+            """
+        )
+
+    async def _click_topwms_next_page(self, page) -> bool:
+        await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+        await page.wait_for_timeout(300)
+        return await page.evaluate(
+            """
+            () => {
+                function visible(el) {
+                    const rect = el.getBoundingClientRect();
+                    const style = window.getComputedStyle(el);
+                    return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
+                }
+                function disabled(el) {
+                    const target = el.querySelector('button') || el;
+                    const classText = `${el.className || ''} ${target.className || ''}`.toLowerCase();
+                    return target.disabled ||
+                        target.getAttribute('disabled') !== null ||
+                        target.getAttribute('aria-disabled') === 'true' ||
+                        classText.includes('disabled') ||
+                        classText.includes('is-disabled');
+                }
+                const selectors = [
+                    '.jx-pagination button.btn-next',
+                    '.jx-pagination .btn-next',
+                    '.jx-pagination__next',
+                    '.el-pagination button.btn-next',
+                    '.el-pagination .btn-next',
+                    '[class*="pagination"] button[class*="next"]',
+                    '[class*="pagination"] [class*="next"]',
+                    'button[aria-label*="next" i]',
+                    'button[title*="next" i]'
+                ];
+                const candidates = selectors
+                    .flatMap(selector => Array.from(document.querySelectorAll(selector)))
+                    .filter(el => visible(el) && !disabled(el));
+                if (!candidates.length) return false;
+
+                const el = candidates[candidates.length - 1];
+                el.scrollIntoView({ block: 'center', inline: 'center' });
+                const target = el.querySelector('button') || el;
+                target.click();
+                return true;
+            }
+            """
+        )
 
     async def _parse_row(self, row) -> ExternalInventoryRecord | None:
         cells = row.locator("td")
@@ -2722,11 +3347,11 @@ class TopWmsStockAdapter:
         if reserved_qty is None:
             reserved_qty = self._parse_int(self._extract_value_by_label(inventory_cell_text, ["Reserved"]))
 
-        pending_putaway_qty = self._parse_int(self._pick_value(info_map, ["待上架", "notstocked-in"]))
+        pending_putaway_qty = self._parse_int(self._pick_value(info_map, ["notstocked-in"]))
         if pending_putaway_qty is None:
             pending_putaway_qty = self._parse_int(self._extract_value_by_label(inventory_cell_text, ["Not Stocked-In"]))
 
-        in_transit_qty = self._parse_int(self._pick_value(info_map, ["在途", "在途库存", "ontheway"]))
+        in_transit_qty = self._parse_int(self._pick_value(info_map, ["ontheway"]))
         if in_transit_qty is None:
             in_transit_qty = self._parse_int(self._extract_value_by_label(inventory_cell_text, ["On the Way"]))
 
@@ -2735,8 +3360,8 @@ class TopWmsStockAdapter:
             defective_qty = self._parse_int(self._extract_value_by_label(inventory_cell_text, ["Defective"]))
 
         pending_values = self._extract_all_values_by_label(inventory_cell_text, "Pending")
-        pending_confirm_qty = self._parse_int(self._pick_value(info_map, ["待确认"]))
-        pending_submit_qty = self._parse_int(self._pick_value(info_map, ["待提交"]))
+        pending_confirm_qty = self._parse_int(self._pick_value(info_map, []))
+        pending_submit_qty = self._parse_int(self._pick_value(info_map, []))
         if pending_confirm_qty is None and pending_values:
             pending_confirm_qty = self._parse_int(pending_values[0])
         if pending_submit_qty is None and len(pending_values) > 1:
@@ -2791,10 +3416,10 @@ class TopWmsStockAdapter:
             'input[name*="account" i]',
             'input[name*="phone" i]',
             'input[placeholder="请输入手机号"]',
-            'input[placeholder*="手机号"]',
+            'input[placeholder*="Phone" i]',
             'input[placeholder*="手机"]',
             'input[placeholder*="账号"]',
-            'input[placeholder*="用户名"]',
+            'input[placeholder*="login" i]',
             'input[placeholder*="account" i]',
             'input[placeholder*="user" i]',
             'input[placeholder*="phone" i]',
@@ -2815,7 +3440,7 @@ class TopWmsStockAdapter:
             'input[type="password"]',
             'input[autocomplete="current-password"]',
             'input[name*="password" i]',
-            'input[placeholder="请输入密码"]',
+            'input[placeholder*="Password" i]',
             'input[placeholder*="密码"]',
             'input[placeholder*="password" i]',
         ]
@@ -2829,7 +3454,7 @@ class TopWmsStockAdapter:
             "button.login-btn",
             'button[type="submit"]',
             'button:has-text("登录")',
-            'button:has-text("登 录")',
+            'button:has-text("Submit")',
             'button:has-text("Login")',
             'button:has-text("Sign in")',
             'input[type="submit"]',
@@ -2916,12 +3541,11 @@ class TopWmsStockAdapter:
             "user": 4,
             "username": 4,
             "login": 3,
-            "手机号": 5,
-            "手机": 4,
-            "账号": 5,
-            "用户": 4,
-            "用户名": 4,
-            "邮箱": 3,
+            "phone": 5,
+            "mobile": 5,
+            "account": 5,
+            "user": 4,
+            "email": 3,
             "email": 3,
         }.items():
             if token in haystack:
@@ -2976,6 +3600,30 @@ class TopWmsStockAdapter:
             return True
         except Exception:  # noqa: BLE001
             return False
+
+    async def _get_login_error(self, page) -> str:
+        selectors = [
+            ".el-message--error",
+            ".ant-message-error",
+            ".ant-message-notice",
+            ".jx-message",
+            ".error-msg",
+            "[class*='error']",
+            ".tips",
+            "[class*='tip']",
+            ".alert",
+            "[class*='alert']",
+            "[class*='warning']",
+        ]
+        for selector in selectors:
+            locator = page.locator(selector).first
+            if await locator.count() == 0:
+                continue
+            try:
+                return _normalize_text(await locator.inner_text())
+            except Exception:  # noqa: BLE001
+                continue
+        return ""
 
     async def _build_login_debug_message(self, page, exc: Exception) -> str:
         screenshot_path, html_path = await self._save_login_debug_artifacts(page)

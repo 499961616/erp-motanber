@@ -20,14 +20,21 @@ request.interceptors.response.use(
   (response) => response.data,
   (error) => {
     const status = error?.response?.status;
+    const isLoginRequest = error?.config?.url === "/auth/login";
+    const shouldSkipGlobalError = error?.config?.skipGlobalError;
     const message = error?.response?.data?.detail || error.message || "请求失败";
 
-    if (status === 401) {
+    if (status === 401 && !isLoginRequest) {
       clearAuth();
-      window.location.href = "/login";
+      if (location.pathname !== "/login") {
+        const redirect = encodeURIComponent(location.pathname + location.search);
+        window.location.href = `/login?redirect=${redirect}`;
+      }
     }
 
-    ElMessage.error(message);
+    if (!shouldSkipGlobalError) {
+      ElMessage.error(message);
+    }
     return Promise.reject(error);
   }
 );

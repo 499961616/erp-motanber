@@ -5,6 +5,7 @@ from app.models.erp_stock_sync_job import ErpStockSyncJob
 from app.models.erp_stock_sync_mapping import ErpStockSyncMapping
 from app.models.erp_sync_record import ErpSyncRecord
 from app.models.file_attachment import FileAttachment
+from app.models.inventory_claim import InventoryClaim
 from app.models.inventory_stock import InventoryStock
 from app.models.inventory_transaction import InventoryTransaction
 from app.models.notify_record import NotifyRecord
@@ -20,6 +21,7 @@ from app.models.shipping_company import ShippingCompany
 from app.models.system_api_config import SystemApiConfig
 from app.models.transit_sync_log import TransitSyncLog
 from app.models.user import User
+from app.models.user_data_permission import UserDataPermission
 from app.models.user_role import UserRole
 
 __all__ = [
@@ -30,6 +32,7 @@ __all__ = [
     "ErpStockSyncMapping",
     "ErpSyncRecord",
     "FileAttachment",
+    "InventoryClaim",
     "InventoryStock",
     "InventoryTransaction",
     "NotifyRecord",
@@ -45,5 +48,6 @@ __all__ = [
     "SystemApiConfig",
     "TransitSyncLog",
     "User",
+    "UserDataPermission",
     "UserRole",
 ]

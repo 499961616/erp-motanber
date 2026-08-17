@@ -13,6 +13,7 @@ class InventoryTransaction(Base):
     stock_id: Mapped[int] = mapped_column(ForeignKey("biz_inventory_stock.id"), nullable=False)
     country: Mapped[str] = mapped_column(String(50), nullable=False)
     warehouse_region: Mapped[str] = mapped_column(String(100), nullable=False)
+    external_warehouse_name: Mapped[str] = mapped_column(String(120), nullable=False, default="")
     product_code: Mapped[str] = mapped_column(String(100), nullable=False)
     color: Mapped[str] = mapped_column(String(50), nullable=False)
     change_type: Mapped[str] = mapped_column(String(20), nullable=False)
