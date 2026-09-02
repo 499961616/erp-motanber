@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 from app.core.auth import get_current_user, get_user_role_codes, require_roles, user_has_any_role
 from app.core.database import SessionLocal, get_db
 from app.models.user import User
+from app.models.factory_preorder import FactoryPreorder
 from app.schemas.file_attachment import FileAttachmentItem, FileAttachmentListResponse
 from app.schemas.order import (
     BatchOrderCreateRequest,
@@ -45,6 +46,9 @@ from app.services.file_service import (
     save_order_attachment,
     save_order_transfer_screenshot,
 )
+from app.services.factory_preorder_service import list_order_factory_preorder_allocations
+from app.services.factory_preorder_service import get_order_factory_preorder_context
+from app.services.factory_preorder_service import validate_factory_preorder_order_request
 from app.services.order_service import (
     apply_order_action,
     can_manage_order_payment_status,
@@ -75,6 +79,7 @@ from app.services.user_data_permission_service import (
     filter_product_items_for_user,
     filter_order_items_for_user,
     user_can_view_order,
+    user_can_access_factory_preorder,
 )
 
 
@@ -100,6 +105,9 @@ USER_HIDDEN_FIELDS = {
     "domestic_land_fee",
     "domestic_fee_unit_price",
     "payment_status",
+    "factory_preorder_id",
+    "factory_preorder_no",
+    "purchase_source",
     "erp_shipping_no",
     "erp_departure_time",
     "erp_storage_no",
@@ -177,6 +185,37 @@ def _assert_can_access_order_item_payload(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="SKU permission denied")
 
 
+def _assert_factory_preorder_location_contains_items(
+    db: Session,
+    *,
+    country: str,
+    erp_warehouse_region: str,
+    erp_warehouse_address: str | None,
+    items,
+) -> None:
+    location_products = list_product_catalog_items_by_inventory(
+        db,
+        country=country,
+        warehouse_region=erp_warehouse_region,
+        warehouse_address=erp_warehouse_address,
+    )
+    available_keys = {
+        (_normalize_sku_lookup(item.product_code), _normalize_sku_lookup(item.color))
+        for item in location_products
+    }
+    requested_keys = {
+        (
+            _normalize_sku_lookup(item.get("product_code") if isinstance(item, dict) else item.product_code),
+            _normalize_sku_lookup(item.get("color") if isinstance(item, dict) else item.color),
+        )
+        for item in items
+    }
+    if not requested_keys or not requested_keys.issubset(available_keys):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="所选国家/仓区不包含当前备货单的全部 SKU",
+        )
+
 def _assert_can_access_update_payload(db: Session, user: User, payload: OrderUpdateRequest, order) -> None:
     update_data = payload.model_dump(exclude_unset=True)
     country = update_data.get("country", order.country)
@@ -232,6 +271,40 @@ def _assert_can_access_create_payload(db: Session, user: User, payload: OrderCre
 
 
 def _assert_can_access_batch_payload(db: Session, user: User, payload: BatchOrderCreateRequest) -> None:
+    if payload.factory_preorder_request_id is not None:
+        if not user_can_access_factory_preorder(
+            db,
+            user,
+            payload.factory_preorder_request_id,
+            country=payload.country,
+            requested_items=payload.items,
+        ):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="备货单不在当前用户的数据权限范围内")
+        try:
+            validate_factory_preorder_order_request(
+                db,
+                payload.factory_preorder_request_id,
+                payload.country,
+                payload.items,
+            )
+        except ValueError as exc:
+            detail = {
+                "PREORDER_REQUEST_NOT_FOUND": "备货单不存在",
+                "PREORDER_REQUEST_NOT_ACTIVE": "备货单当前不可申请",
+                "PREORDER_REQUEST_COUNTRY_MISMATCH": "订单国家与备货单限制国家不一致",
+                "PREORDER_REQUEST_SKU_MISMATCH": "订单商品与备货单商品不一致",
+                "PREORDER_REQUEST_QUANTITY_EXCEEDS_AVAILABLE": "申请数量超过备货单可用现货量",
+            }.get(str(exc), "备货单申请校验失败")
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail) from exc
+        _assert_factory_preorder_location_contains_items(
+            db,
+            country=payload.country,
+            erp_warehouse_region=payload.erp_warehouse_region,
+            erp_warehouse_address=payload.erp_warehouse_address,
+            items=payload.items,
+        )
+        return
+
     for item in payload.items:
         _assert_can_access_order_item_payload(
             db,
@@ -287,6 +360,8 @@ def _sanitize_order_detail_payload(payload: dict, user: User) -> dict:
     for field_name in USER_HIDDEN_FIELDS:
         sanitized[field_name] = None
     sanitized["transfer_screenshot_files"] = []
+    sanitized["factory_preorder_allocations"] = []
+    sanitized["factory_preorder_context"] = None
     return sanitized
 
 
@@ -431,6 +506,19 @@ def _build_order_detail_response(db: Session, order, user: User) -> OrderDetailR
         for item in list_order_tracking_numbers(db, order.id)
     ]
     payload["available_actions"] = _get_visible_order_actions(order, user)
+    payload["factory_preorder_allocations"] = [
+        item.model_dump() for item in list_order_factory_preorder_allocations(db, order.id)
+    ] if (_is_admin(user) or _is_purchaser(user)) else []
+    payload["factory_preorder_context"] = (
+        get_order_factory_preorder_context(db, order.id)
+        if (_is_admin(user) or _is_purchaser(user))
+        else None
+    )
+    payload["factory_preorder_no"] = (
+        payload["factory_preorder_context"].get("preorder_no")
+        if payload["factory_preorder_context"]
+        else None
+    )
     return OrderDetailResponse(**_sanitize_order_detail_payload(payload, user))
 
 
@@ -468,6 +556,7 @@ def check_duplicate_orders(
 ):
     items, total = find_duplicate_orders(
         db,
+        user=user,
         product_code=product_code.strip(),
         color=color.strip(),
         country=country.strip(),
@@ -580,8 +669,22 @@ def get_orders(
         submit_user_id=submit_user_id if _is_admin(user) else None,
         visibility_user=user,
     )
+    preorder_ids = {
+        item.factory_preorder_id for item in items if item.factory_preorder_id is not None
+    }
+    preorder_no_by_id = {
+        preorder.id: preorder.preorder_no
+        for preorder in db.query(FactoryPreorder).filter(FactoryPreorder.id.in_(preorder_ids)).all()
+    } if preorder_ids and (_is_admin(user) or _is_purchaser(user)) else {}
+    response_items = []
+    for item in items:
+        item_payload = OrderSummary.model_validate(item).model_dump()
+        item_payload["factory_preorder_no"] = preorder_no_by_id.get(item.factory_preorder_id)
+        response_items.append(
+            OrderSummary.model_validate(_sanitize_order_detail_payload(item_payload, user))
+        )
     return OrderListResponse(
-        items=[OrderSummary.model_validate(_sanitize_order_detail_payload(OrderSummary.model_validate(item).model_dump(), user)) for item in items],
+        items=response_items,
         total=total,
         page=page,
         page_size=page_size,
@@ -666,6 +769,9 @@ def apply_order_action_api(
         operator_id=user.id,
         operator_name=user.real_name or user.username,
         remark=payload.remark,
+        factory_preorder_allocations=payload.factory_preorder_allocations,
+        quantity_adjustments=payload.quantity_adjustments,
+        warehouse_receipts=payload.warehouse_receipts,
     )
     try:
         order = apply_order_action(db, order_id, action_code, normalized_payload)
@@ -678,12 +784,48 @@ def apply_order_action_api(
             detail = "采购确认前请先填写供应商/工厂"
         elif str(exc) == "ORDER_AMOUNT_REQUIRED":
             detail = "采购确认前请先填写订单金额"
+        elif str(exc) == "ORDER_ITEM_AMOUNT_REQUIRED":
+            detail = "采购确认前请填写每个商品的产品总金额"
         elif str(exc) == "FIRST_LEG_FEE_AMOUNT_REQUIRED":
             detail = "采购确认前请先填写头层费用金额"
         elif str(exc) == "TRACKING_NO_REQUIRED":
             detail = "还未填写物流单号，请先新增物流单号"
         elif str(exc) == "VOID_REASON_REQUIRED":
             detail = "请填写作废原因"
+        elif str(exc) == "PREORDER_AVAILABLE_NOT_ENOUGH":
+            detail = "工厂备货可分配数量不足，请刷新后重新选择"
+        elif str(exc) == "AVAILABLE_EXCEEDS_PLANNED_BALANCE":
+            detail = "填写的工厂现货超过预付单剩余可备货数量"
+        elif str(exc) == "PREORDER_SUPPLIER_MISMATCH":
+            detail = "一个业务订单只能使用同一厂家，请勿混合不同厂家的备货单"
+        elif str(exc) == "PREORDER_PARENT_MISMATCH":
+            detail = "一个业务订单只能绑定一张工厂备货单"
+        elif str(exc) == "PREORDER_COUNTRY_MISMATCH":
+            detail = "所选工厂备货单与订单国家/地区不一致"
+        elif str(exc) == "PREORDER_SKU_MISMATCH":
+            detail = "所选工厂备货 SKU 与订单商品不一致"
+        elif str(exc) in {"PREORDER_ITEM_NOT_FOUND", "PREORDER_NOT_ACTIVE"}:
+            detail = "所选工厂备货记录不存在或已不可用"
+        elif str(exc) == "ALLOCATION_EXCEEDS_ORDER_QUANTITY":
+            detail = "备货分配数量不能超过订单商品数量"
+        elif str(exc) == "DUPLICATE_ORDER_ITEM_ALLOCATION":
+            detail = "同一订单商品不能重复分配同一备货来源"
+        elif str(exc) == "DUPLICATE_ORDER_ITEM_QUANTITY_ADJUSTMENT":
+            detail = "同一订单商品不能重复提交确认数量"
+        elif str(exc) == "QUANTITY_CHANGE_REASON_REQUIRED":
+            detail = "采购修改订单数量时必须填写修改原因"
+        elif str(exc) == "DUPLICATE_WAREHOUSE_RECEIPT_ITEM":
+            detail = "同一订单商品不能重复提交入仓数量"
+        elif str(exc) == "WAREHOUSE_RECEIPTS_INCOMPLETE":
+            detail = "请确认订单内每个商品的海外仓入仓数量"
+        elif str(exc) == "ORDER_ITEM_NOT_FOUND":
+            detail = "提交的订单商品不存在，请刷新后重试"
+        elif str(exc) == "PREORDER_PARENT_CONFLICT":
+            detail = "一个业务订单只能引用一个工厂备货父单，请统一选择同一备货单"
+        elif str(exc) == "PREORDER_REQUEST_ALLOCATION_REQUIRED":
+            detail = "该订单由备货单发起，采购确认时必须使用申请的备货父单"
+        elif str(exc) == "PREORDER_REQUEST_PARENT_MISMATCH":
+            detail = "所选备货来源与运营申请的父备货单不一致"
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail) from exc
 
     if order is None:
@@ -928,6 +1070,16 @@ def update_order_api(order_id: int, payload: OrderUpdateRequest, db: Session = D
             detail = "订单状态非法，请选择有效的状态值"
         elif str(exc) == "INVALID_ORDER_STATUS_TRANSITION":
             detail = "订单状态流转不合法，禁止越级或非法跳转"
+        elif str(exc) == "WAREHOUSE_RECEIPT_ACTION_REQUIRED":
+            detail = "请通过“确认海外仓入仓数量”操作推进订单状态"
+        elif str(exc) == "PURCHASE_CONFIRMED_ITEM_LOCKED":
+            detail = "采购已确认，商品、SKU、颜色和数量不可通过普通编辑修改"
+        elif str(exc) == "FACTORY_PREORDER_REQUEST_ITEM_LOCKED":
+            detail = "备货申请订单的商品、SKU、颜色和国家不可修改"
+        elif str(exc) == "PREORDER_REQUEST_QUANTITY_EXCEEDS_AVAILABLE":
+            detail = "申请数量超过备货单当前可发货数量"
+        elif str(exc) in {"PREORDER_REQUEST_NOT_FOUND", "PREORDER_REQUEST_NOT_ACTIVE"}:
+            detail = "申请的备货单不存在或当前不可用"
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail) from exc
     if order is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found")

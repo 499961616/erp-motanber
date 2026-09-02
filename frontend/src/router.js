@@ -5,11 +5,13 @@ import { getToken, hasAnyRole } from "./utils/auth";
 const LoginPage = () => import("./views/LoginPage.vue");
 const DashboardPage = () => import("./views/DashboardPage.vue");
 const OrderListPage = () => import("./views/OrderListPage.vue");
+const FactoryPreorderPage = () => import("./views/FactoryPreorderPage.vue");
 const InventoryPage = () => import("./views/InventoryPage.vue");
 const NotificationPage = () => import("./views/NotificationPage.vue");
 const BasicSettingsPage = () => import("./views/BasicSettingsPage.vue");
 const SystemSettingsPage = () => import("./views/SystemSettingsPage.vue");
 const UserManagementPage = () => import("./views/UserManagementPage.vue");
+const OrderPurchaseAllocationPrototype = () => import("./views/OrderPurchaseAllocationPrototype.vue");
 
 const routes = [
   {
@@ -31,6 +33,12 @@ const routes = [
     path: "/orders",
     name: "orders",
     component: OrderListPage
+  },
+  {
+    path: "/factory-preorders",
+    name: "factory-preorders",
+    component: FactoryPreorderPage,
+    meta: { roles: ["admin", "purchaser", "user"] }
   },
   {
     path: "/inventory",
@@ -72,6 +80,15 @@ const routes = [
     meta: { roles: ["admin"] }
   }
 ];
+
+if (import.meta.env.DEV) {
+  routes.push({
+    path: "/prototype/purchase-allocation",
+    name: "purchase-allocation-prototype",
+    component: OrderPurchaseAllocationPrototype,
+    meta: { public: true }
+  });
+}
 
 const router = createRouter({
   history: createWebHistory(),

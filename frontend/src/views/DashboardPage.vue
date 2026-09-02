@@ -659,10 +659,12 @@ const orderStatusPresentation = [
   { status: "CREATED", statuses: ["CREATED"], label: "已下单", tone: "is-blue", icon: "order" },
   { status: "SCHEDULING", statuses: ["SCHEDULING"], label: "排产中", tone: "is-orange", icon: "schedule" },
   { status: "IN_PRODUCTION", statuses: ["IN_PRODUCTION"], label: "生产中", tone: "is-amber", icon: "production" },
+  { status: "WAIT_FACTORY_SHIPMENT", statuses: ["WAIT_FACTORY_SHIPMENT"], label: "待工厂发货", tone: "is-cyan", icon: "truck" },
   { status: "FACTORY_SHIPPED", statuses: ["FACTORY_SHIPPED"], label: "工厂已发货", tone: "is-violet", icon: "truck" },
   { status: "ARRIVED_DOMESTIC_WAREHOUSE", statuses: ["ARRIVED_DOMESTIC_WAREHOUSE"], label: "已到国内仓", tone: "is-cyan", icon: "warehouse" },
   { status: "OVERSEAS_SHIPPED", statuses: ["OVERSEAS_SHIPPED"], label: "海外已发货", tone: "is-blue-soft", icon: "shipment" },
   { status: "OVERSEAS_ARRIVED", statuses: ["OVERSEAS_ARRIVED"], label: "海外已到仓", tone: "is-pink", icon: "depot" },
+  { status: "OVERSEAS_WAREHOUSE_CONFIRMED", statuses: ["OVERSEAS_WAREHOUSE_CONFIRMED"], label: "海外仓入仓已确认", tone: "is-pink", icon: "depot" },
   { status: "DOMESTIC_FINISHED", statuses: ["DOMESTIC_FINISHED", "READY_STOCK_DIRECT"], label: "已完成", tone: "is-green", icon: "success" },
   { status: "CANCELLED", statuses: ["CANCELLED"], label: "已取消", tone: "is-slate", icon: "cancel" }
 ];

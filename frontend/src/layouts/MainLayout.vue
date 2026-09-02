@@ -20,6 +20,15 @@
           <span class="sidebar__link-icon">单</span>
           <span class="sidebar__link-text">订单列表</span>
         </router-link>
+        <router-link
+          v-if="canViewFactoryPreorders"
+          class="sidebar__link"
+          :class="{ 'is-current': route.name === 'factory-preorders' }"
+          to="/factory-preorders"
+        >
+          <span class="sidebar__link-icon">备</span>
+          <span class="sidebar__link-text">工厂备货预付单</span>
+        </router-link>
         <div v-if="showInventoryMenu" class="sidebar__group">
           <button
             class="sidebar__group-title"
@@ -226,6 +235,7 @@ const canViewInventory = hasAnyRole(["admin", "purchaser", "user"]);
 const canViewErpInventory = hasAnyRole(["admin", "purchaser", "user"]);
 const canUseInventoryClaims = hasAnyRole(["user"]);
 const showInventoryMenu = canViewInventory;
+const canViewFactoryPreorders = hasAnyRole(["admin", "purchaser", "user"]);
 const canManageSettings = hasAnyRole(["admin", "purchaser"]);
 const isAdmin = hasAnyRole(["admin"]);
 const isDashboardRoute = computed(() => route.name === "dashboard");
@@ -268,6 +278,9 @@ const pageHeading = computed(() => {
   if (route.name === "orders") {
     return "订单列表";
   }
+  if (route.name === "factory-preorders") {
+    return "工厂备货预付单";
+  }
   if (route.name === "basic-settings") {
     return "基础设置";
   }
@@ -301,6 +314,9 @@ const breadcrumb = computed(() => {
   }
   if (route.name === "orders") {
     return "主菜单 / 订单列表";
+  }
+  if (route.name === "factory-preorders") {
+    return "采购管理 / 工厂备货预付单";
   }
   if (route.name === "notifications") {
     return "工作台 / 站内消息";

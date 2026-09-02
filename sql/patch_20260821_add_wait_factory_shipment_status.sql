@@ -1,0 +1,54 @@
+INSERT INTO biz_config_option (
+  config_type,
+  config_key,
+  config_value,
+  sort_no,
+  status,
+  remark
+)
+VALUES (
+  'order_status',
+  'WAIT_FACTORY_SHIPMENT',
+  _utf8mb4 0xE5BE85E5B7A5E58E82E58F91E8B4A7,
+  4,
+  1,
+  _utf8mb4 0xE5B7A5E58E82E5A487E8B4A7E9A284E4BB98E58D95E98787E8B4ADE7A1AEE8AEA4E5908EEFBC8CE7AD89E5BE85E5B7A5E58E82E58F91E8B4A7
+)
+ON DUPLICATE KEY UPDATE
+  config_value = VALUES(config_value),
+  sort_no = VALUES(sort_no),
+  status = VALUES(status),
+  remark = VALUES(remark);
+
+UPDATE biz_config_option
+SET sort_no = CASE config_key
+  WHEN 'READY_STOCK_DIRECT' THEN 5
+  WHEN 'FACTORY_SHIPPED' THEN 6
+  WHEN 'ARRIVED_DOMESTIC_WAREHOUSE' THEN 7
+  WHEN 'OVERSEAS_SHIPPED' THEN 8
+  WHEN 'OVERSEAS_ARRIVED' THEN 9
+  WHEN 'DOMESTIC_FINISHED' THEN 10
+  WHEN 'CANCELLED' THEN 11
+  WHEN 'VOID_REQUESTED' THEN 12
+  WHEN 'VOIDED' THEN 13
+  ELSE sort_no
+END
+WHERE config_type = 'order_status'
+  AND config_key IN (
+    'READY_STOCK_DIRECT',
+    'FACTORY_SHIPPED',
+    'ARRIVED_DOMESTIC_WAREHOUSE',
+    'OVERSEAS_SHIPPED',
+    'OVERSEAS_ARRIVED',
+    'DOMESTIC_FINISHED',
+    'CANCELLED',
+    'VOID_REQUESTED',
+    'VOIDED'
+  );
+
+UPDATE biz_order
+SET current_status = 'WAIT_FACTORY_SHIPMENT',
+    updated_at = CURRENT_TIMESTAMP
+WHERE purchase_confirm_status = 1
+  AND purchase_source = 'FACTORY_PREORDER'
+  AND current_status IN ('CREATED', 'SCHEDULING', 'IN_PRODUCTION');

@@ -81,11 +81,19 @@ CREATE TABLE IF NOT EXISTS biz_order (
   product_code VARCHAR(100) NOT NULL COMMENT '鍟嗗搧缂栫爜',
   goods_name VARCHAR(200) NOT NULL COMMENT '鍟嗗搧鍚嶇О',
   quantity INT NOT NULL COMMENT '鏁伴噺',
+  original_quantity INT DEFAULT NULL,
+  quantity_change_reason VARCHAR(500) DEFAULT NULL,
+  quantity_changed_by BIGINT DEFAULT NULL,
+  quantity_changed_by_name VARCHAR(50) DEFAULT NULL,
+  quantity_changed_at DATETIME DEFAULT NULL,
   color VARCHAR(50) NOT NULL COMMENT '棰滆壊',
   country VARCHAR(50) NOT NULL COMMENT '鍥藉',
   erp_warehouse_region VARCHAR(100) NOT NULL COMMENT 'ERP浠撳簱鍦板尯',
   erp_warehouse_address VARCHAR(120) DEFAULT NULL COMMENT 'ERP浠撳簱鍦板潃',
   supplier_name VARCHAR(100) DEFAULT NULL COMMENT '渚涘簲鍟?宸ュ巶',
+  requested_factory_preorder_id BIGINT DEFAULT NULL,
+  factory_preorder_id BIGINT DEFAULT NULL,
+  purchase_source VARCHAR(30) DEFAULT NULL,
   order_amount DECIMAL(12,2) DEFAULT NULL COMMENT '璁㈠崟閲戦',
   first_leg_fee_amount DECIMAL(12,2) DEFAULT NULL COMMENT '澶村眰璐圭敤閲戦',
   purchase_confirm_status TINYINT NOT NULL DEFAULT 0 COMMENT '閲囪喘纭鐘舵€?0鏈‘璁?1宸茬‘璁?,
@@ -114,6 +122,9 @@ CREATE TABLE IF NOT EXISTS biz_order (
   KEY idx_current_status (current_status),
   KEY idx_country (country),
   KEY idx_erp_warehouse_region (erp_warehouse_region),
+  KEY idx_order_requested_factory_preorder (requested_factory_preorder_id),
+  KEY idx_order_factory_preorder (factory_preorder_id),
+  KEY idx_order_purchase_source (purchase_source),
   KEY idx_purchase_confirm_status (purchase_confirm_status),
   KEY idx_created_at (created_at),
   CONSTRAINT fk_order_submit_user FOREIGN KEY (submit_user_id) REFERENCES sys_user (id)
@@ -128,6 +139,8 @@ CREATE TABLE IF NOT EXISTS biz_order_item (
   product_code VARCHAR(100) NOT NULL COMMENT '鍟嗗搧缂栫爜',
   goods_name VARCHAR(200) NOT NULL COMMENT '鍟嗗搧鍚嶇О',
   quantity INT NOT NULL COMMENT '鏁伴噺',
+  overseas_warehouse_received_qty INT DEFAULT NULL COMMENT '海外仓实际入仓数量',
+  warehouse_receipt_previous_qty INT DEFAULT NULL COMMENT '海外仓入仓确认前数量',
   color VARCHAR(50) NOT NULL COMMENT '棰滆壊',
   order_amount DECIMAL(12,2) DEFAULT NULL COMMENT '鍟嗗搧璁㈠崟閲戦',
   remark VARCHAR(500) DEFAULT NULL COMMENT '鍟嗗搧澶囨敞',
@@ -443,6 +456,169 @@ ADD COLUMN IF NOT EXISTS country_value VARCHAR(50) DEFAULT NULL COMMENT 'country
 
 ALTER TABLE biz_config_option
 ADD COLUMN IF NOT EXISTS warehouse_address VARCHAR(1000) DEFAULT NULL COMMENT 'warehouse addresses' AFTER country_value;
+
+-- Factory preorder and staged shipment flow
+CREATE TABLE IF NOT EXISTS biz_factory_preorder (
+  id BIGINT PRIMARY KEY AUTO_INCREMENT,
+  preorder_no VARCHAR(50) NOT NULL,
+  supplier_name VARCHAR(100) NOT NULL,
+  country VARCHAR(50) DEFAULT NULL,
+  preorder_date DATE NOT NULL,
+  expected_completion_date DATE DEFAULT NULL,
+  currency VARCHAR(10) NOT NULL DEFAULT 'CNY',
+  total_amount DECIMAL(14,2) DEFAULT NULL,
+  status VARCHAR(30) NOT NULL DEFAULT 'ACTIVE',
+  auto_paid TINYINT NOT NULL DEFAULT 0 COMMENT 'all child orders shipped and paid',
+  auto_paid_at DATETIME DEFAULT NULL,
+  remark VARCHAR(500) DEFAULT NULL,
+  created_by BIGINT DEFAULT NULL,
+  created_by_name VARCHAR(50) DEFAULT NULL,
+  updated_by BIGINT DEFAULT NULL,
+  updated_by_name VARCHAR(50) DEFAULT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  UNIQUE KEY uk_factory_preorder_no (preorder_no),
+  KEY idx_factory_preorder_supplier (supplier_name),
+  KEY idx_factory_preorder_status (status)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS biz_factory_preorder_item (
+  id BIGINT PRIMARY KEY AUTO_INCREMENT,
+  preorder_id BIGINT NOT NULL,
+  product_name VARCHAR(100) NOT NULL,
+  product_code VARCHAR(100) NOT NULL,
+  goods_name VARCHAR(200) DEFAULT NULL,
+  color VARCHAR(50) NOT NULL,
+  planned_qty INT NOT NULL,
+  produced_qty INT NOT NULL DEFAULT 0,
+  stopped_qty INT NOT NULL DEFAULT 0,
+  released_qty INT NOT NULL DEFAULT 0,
+  reserved_qty INT NOT NULL DEFAULT 0,
+  shipped_qty INT NOT NULL DEFAULT 0,
+  warehouse_received_qty INT NOT NULL DEFAULT 0,
+  unit_price DECIMAL(12,4) DEFAULT NULL,
+  remark VARCHAR(500) DEFAULT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  UNIQUE KEY uk_factory_preorder_item_sku (preorder_id, product_code, color),
+  KEY idx_factory_preorder_item_sku (product_code, color),
+  CONSTRAINT fk_factory_preorder_item_header FOREIGN KEY (preorder_id) REFERENCES biz_factory_preorder (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS biz_factory_preorder_stop (
+  id BIGINT PRIMARY KEY AUTO_INCREMENT,
+  preorder_id BIGINT NOT NULL,
+  preorder_item_id BIGINT NOT NULL,
+  quantity INT NOT NULL,
+  reason VARCHAR(100) NOT NULL,
+  remark VARCHAR(500) DEFAULT NULL,
+  operator_id BIGINT DEFAULT NULL,
+  operator_name VARCHAR(50) DEFAULT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  KEY idx_factory_stop_preorder (preorder_id),
+  KEY idx_factory_stop_item (preorder_item_id),
+  CONSTRAINT fk_factory_stop_header FOREIGN KEY (preorder_id) REFERENCES biz_factory_preorder (id),
+  CONSTRAINT fk_factory_stop_item FOREIGN KEY (preorder_item_id) REFERENCES biz_factory_preorder_item (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS biz_factory_preorder_production (
+  id BIGINT PRIMARY KEY AUTO_INCREMENT,
+  preorder_id BIGINT NOT NULL,
+  preorder_item_id BIGINT NOT NULL,
+  quantity INT NOT NULL,
+  completed_at DATETIME NOT NULL,
+  remark VARCHAR(500) DEFAULT NULL,
+  operator_id BIGINT DEFAULT NULL,
+  operator_name VARCHAR(50) DEFAULT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  KEY idx_factory_production_preorder (preorder_id),
+  KEY idx_factory_production_item (preorder_item_id),
+  CONSTRAINT fk_factory_production_header FOREIGN KEY (preorder_id) REFERENCES biz_factory_preorder (id),
+  CONSTRAINT fk_factory_production_item FOREIGN KEY (preorder_item_id) REFERENCES biz_factory_preorder_item (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS biz_factory_preorder_payment (
+  id BIGINT PRIMARY KEY AUTO_INCREMENT,
+  preorder_id BIGINT NOT NULL,
+  payment_type VARCHAR(30) NOT NULL,
+  amount DECIMAL(14,2) NOT NULL,
+  paid_at DATETIME NOT NULL,
+  payment_method VARCHAR(50) DEFAULT NULL,
+  reference_no VARCHAR(100) DEFAULT NULL,
+  remark VARCHAR(500) DEFAULT NULL,
+  operator_id BIGINT DEFAULT NULL,
+  operator_name VARCHAR(50) DEFAULT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  KEY idx_factory_payment_preorder (preorder_id),
+  CONSTRAINT fk_factory_payment_header FOREIGN KEY (preorder_id) REFERENCES biz_factory_preorder (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS biz_factory_preorder_allocation (
+  id BIGINT PRIMARY KEY AUTO_INCREMENT,
+  preorder_id BIGINT NOT NULL,
+  preorder_item_id BIGINT NOT NULL,
+  order_id BIGINT NOT NULL,
+  order_item_id BIGINT NOT NULL,
+  allocated_qty INT NOT NULL,
+  shipped_qty INT NOT NULL DEFAULT 0,
+  warehouse_received_qty INT DEFAULT NULL,
+  status VARCHAR(30) NOT NULL DEFAULT 'RESERVED',
+  product_code VARCHAR(100) NOT NULL,
+  color VARCHAR(50) NOT NULL,
+  warehouse_region VARCHAR(100) DEFAULT NULL,
+  warehouse_address VARCHAR(120) DEFAULT NULL,
+  operator_id BIGINT DEFAULT NULL,
+  operator_name VARCHAR(50) DEFAULT NULL,
+  released_at DATETIME DEFAULT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  UNIQUE KEY uk_factory_preorder_allocation_item (order_item_id, preorder_item_id),
+  KEY idx_factory_allocation_preorder (preorder_id),
+  KEY idx_factory_allocation_order (order_id),
+  KEY idx_factory_allocation_status (status),
+  CONSTRAINT fk_factory_allocation_header FOREIGN KEY (preorder_id) REFERENCES biz_factory_preorder (id),
+  CONSTRAINT fk_factory_allocation_preorder_item FOREIGN KEY (preorder_item_id) REFERENCES biz_factory_preorder_item (id),
+  CONSTRAINT fk_factory_allocation_order FOREIGN KEY (order_id) REFERENCES biz_order (id),
+  CONSTRAINT fk_factory_allocation_order_item FOREIGN KEY (order_item_id) REFERENCES biz_order_item (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS biz_factory_preorder_shipment (
+  id BIGINT PRIMARY KEY AUTO_INCREMENT,
+  shipment_no VARCHAR(50) NOT NULL,
+  preorder_id BIGINT NOT NULL,
+  order_id BIGINT DEFAULT NULL,
+  shipment_type VARCHAR(30) NOT NULL,
+  country VARCHAR(50) DEFAULT NULL,
+  warehouse_region VARCHAR(100) NOT NULL,
+  warehouse_address VARCHAR(120) DEFAULT NULL,
+  tracking_no VARCHAR(100) DEFAULT NULL,
+  shipping_company VARCHAR(100) DEFAULT NULL,
+  shipped_at DATETIME NOT NULL,
+  remark VARCHAR(500) DEFAULT NULL,
+  operator_id BIGINT DEFAULT NULL,
+  operator_name VARCHAR(50) DEFAULT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE KEY uk_factory_shipment_no (shipment_no),
+  KEY idx_factory_shipment_preorder (preorder_id),
+  KEY idx_factory_shipment_order (order_id),
+  CONSTRAINT fk_factory_shipment_header FOREIGN KEY (preorder_id) REFERENCES biz_factory_preorder (id),
+  CONSTRAINT fk_factory_shipment_order FOREIGN KEY (order_id) REFERENCES biz_order (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS biz_factory_preorder_shipment_item (
+  id BIGINT PRIMARY KEY AUTO_INCREMENT,
+  shipment_id BIGINT NOT NULL,
+  preorder_item_id BIGINT NOT NULL,
+  allocation_id BIGINT DEFAULT NULL,
+  quantity INT NOT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  KEY idx_factory_shipment_item_batch (shipment_id),
+  KEY idx_factory_shipment_item_preorder (preorder_item_id),
+  KEY idx_factory_shipment_item_allocation (allocation_id),
+  CONSTRAINT fk_factory_shipment_item_batch FOREIGN KEY (shipment_id) REFERENCES biz_factory_preorder_shipment (id),
+  CONSTRAINT fk_factory_shipment_item_preorder FOREIGN KEY (preorder_item_id) REFERENCES biz_factory_preorder_item (id),
+  CONSTRAINT fk_factory_shipment_item_allocation FOREIGN KEY (allocation_id) REFERENCES biz_factory_preorder_allocation (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 SET FOREIGN_KEY_CHECKS = 1;
 

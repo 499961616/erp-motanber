@@ -6,6 +6,8 @@ from fastapi.staticfiles import StaticFiles
 
 from app.api.v1.router import api_router
 from app.core.config import settings
+from app.core.database import SessionLocal
+from app.services.factory_preorder_service import reconcile_factory_preorder_child_orders
 from app.services.erp_stock_sync_scheduler import (
     start_erp_stock_sync_scheduler,
     stop_erp_stock_sync_scheduler,
@@ -41,6 +43,15 @@ async def add_content_type_options_header(request, call_next):
 @app.on_event("startup")
 def on_startup():
     ensure_runtime_schema()
+    db = SessionLocal()
+    try:
+        reconcile_factory_preorder_child_orders(db)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
     start_erp_stock_sync_scheduler()
     start_transit_warehouse_sync_scheduler()
 

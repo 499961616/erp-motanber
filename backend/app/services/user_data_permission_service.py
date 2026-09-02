@@ -4,6 +4,7 @@ from sqlalchemy import and_, exists, func, or_
 from sqlalchemy.orm import Query, Session, aliased
 
 from app.models.inventory_stock import InventoryStock
+from app.models.factory_preorder import FactoryPreorder, FactoryPreorderItem
 from app.models.order import Order
 from app.models.order_item import OrderItem
 from app.models.product_catalog import ProductCatalog
@@ -161,6 +162,88 @@ def user_can_access_sku(
     )
 
 
+def user_can_access_factory_preorder(
+    db: Session,
+    user: User,
+    preorder_id: int,
+    *,
+    country: str | None = None,
+    requested_items=None,
+) -> bool:
+    if user_has_full_data_access(user):
+        return True
+    preorder = db.query(FactoryPreorder).filter(FactoryPreorder.id == preorder_id).first()
+    if preorder is None:
+        return False
+    items = db.query(FactoryPreorderItem).filter(FactoryPreorderItem.preorder_id == preorder_id).all()
+    visible_items = filter_factory_preorder_items_for_user(
+        db,
+        user,
+        country=preorder.country or country,
+        items=items,
+    )
+    if requested_items is None:
+        return bool(visible_items)
+    visible_keys = {
+        (_normalize_lookup(item.product_code), _normalize_lookup(item.color))
+        for item in visible_items
+    }
+    return all(
+        (_normalize_lookup(item.product_code), _normalize_lookup(item.color)) in visible_keys
+        for item in requested_items
+    )
+
+
+def filter_factory_preorder_items_for_user(
+    db: Session,
+    user: User,
+    *,
+    country: str | None,
+    items,
+):
+    if user_has_full_data_access(user):
+        return list(items)
+    target_country = _normalize_text(country)
+    permissions = [_scope_from_permission(row) for row in list_user_data_permissions(db, user.id)]
+    return [
+        item
+        for item in items
+        if any(
+            (not target_country or scope.country is None or scope.country == target_country)
+            and (scope.product_code is None or _normalize_lookup(scope.product_code) == _normalize_lookup(item.product_code))
+            and (scope.color is None or _normalize_lookup(scope.color) == _normalize_lookup(item.color))
+            for scope in permissions
+        )
+    ]
+
+
+def apply_factory_preorder_visibility_filter(query: Query, user: User) -> Query:
+    if user_has_full_data_access(user):
+        return query
+    item = aliased(FactoryPreorderItem)
+    permission = aliased(UserDataPermission)
+    return query.filter(
+        exists().where(
+            and_(
+                item.preorder_id == FactoryPreorder.id,
+                exists().where(
+                    and_(
+                        permission.user_id == user.id,
+                        permission.status == 1,
+                        or_(
+                            FactoryPreorder.country.is_(None),
+                            FactoryPreorder.country == "",
+                            _permission_column_match(permission.country, FactoryPreorder.country),
+                        ),
+                        _permission_lookup_match(permission.product_code, item.product_code),
+                        _permission_lookup_match(permission.color, item.color),
+                    )
+                ).correlate(FactoryPreorder, item),
+            )
+        ).correlate(FactoryPreorder)
+    )
+
+
 def filter_product_items_for_user(
     db: Session,
     user: User,
@@ -228,17 +311,20 @@ def apply_order_visibility_filter(query: Query, user: User) -> Query:
         return query
     order_item = aliased(OrderItem)
     return query.filter(
-        exists().where(
+        or_(
+            Order.submit_user_id == user.id,
+            exists().where(
             and_(
                 order_item.order_id == Order.id,
                 _permission_exists_for_order_item(user.id, order_item),
             )
-        ).correlate(Order)
+            ).correlate(Order),
+        )
     )
 
 
 def user_can_view_order(db: Session, user: User, order: Order, items: list[OrderItem] | None = None) -> bool:
-    if user_has_full_data_access(user):
+    if user_has_full_data_access(user) or order.submit_user_id == user.id:
         return True
     order_items = items
     if order_items is None:
@@ -258,7 +344,7 @@ def user_can_view_order(db: Session, user: User, order: Order, items: list[Order
 
 
 def filter_order_items_for_user(db: Session, user: User, order: Order, items: list[OrderItem]) -> list[OrderItem]:
-    if user_has_full_data_access(user):
+    if user_has_full_data_access(user) or order.submit_user_id == user.id:
         return items
     return [
         item

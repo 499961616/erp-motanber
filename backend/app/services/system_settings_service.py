@@ -32,6 +32,8 @@ BEST800_PROVIDER_CODE = "best800"
 BEST800_PROVIDER_NAME = "\u767e\u4e16\u5feb\u9012"
 BAOHAN_PROVIDER_CODE = "baohan"
 BAOHAN_PROVIDER_NAME = "\u5b9d\u6db5\u7269\u6d41"
+AMYIGO_PROVIDER_CODE = "amyigo"
+AMYIGO_PROVIDER_NAME = "\u9cb2\u8fd0\u7269\u6d41"
 
 
 def _normalize_text(value: str | None) -> str:

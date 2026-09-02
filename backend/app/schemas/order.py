@@ -21,6 +21,10 @@ class OrderBase(BaseModel):
     erp_warehouse_region: str
     erp_warehouse_address: str | None = None
     supplier_name: str | None = None
+    requested_factory_preorder_id: int | None = None
+    factory_preorder_id: int | None = None
+    factory_preorder_no: str | None = None
+    purchase_source: str | None = None
     order_amount: float | None = None
     first_leg_fee_amount: float | None = None
     purchase_confirm_status: int
@@ -59,6 +63,12 @@ class OrderItemResponse(BaseModel):
     product_code: str
     goods_name: str
     quantity: int
+    overseas_warehouse_received_qty: int | None = None
+    warehouse_receipt_previous_qty: int | None = None
+    original_quantity: int | None = None
+    quantity_change_reason: str | None = None
+    quantity_changed_by_name: str | None = None
+    quantity_changed_at: datetime | None = None
     color: str
     order_amount: float | None = None
     remark: str | None = None
@@ -157,6 +167,7 @@ class OrderErpSyncRequest(BaseModel):
     erp_expected_arrival_time: datetime | None = None
     erp_warehouse_arrival_time: datetime | None = None
     erp_storage_no: str | None = Field(None, max_length=100)
+    first_leg_fee_amount: float | None = Field(None, ge=0)
     sync_type: str = Field(default="API", max_length=50)
     source_type: str = Field(default="ERP", max_length=50)
     operator_id: int | None = None
@@ -200,6 +211,7 @@ class DuplicateOrderItem(BaseModel):
     country: str
     current_status: str
     submit_user_name: str
+    quantity: int
     created_at: datetime
 
 
@@ -209,10 +221,32 @@ class DuplicateOrderCheckResponse(BaseModel):
     items: list[DuplicateOrderItem]
 
 
+class OrderFactoryPreorderAllocationRequest(BaseModel):
+    order_item_id: int
+    preorder_item_id: int
+    quantity: int = Field(..., ge=1)
+    available_qty: int | None = Field(None, ge=0)
+    quantity_change_reason: str | None = Field(None, max_length=500)
+
+
+class OrderPurchaseQuantityAdjustmentRequest(BaseModel):
+    order_item_id: int
+    quantity: int = Field(..., ge=1)
+    quantity_change_reason: str | None = Field(None, max_length=500)
+
+
+class OrderWarehouseReceiptItemRequest(BaseModel):
+    order_item_id: int
+    received_qty: int = Field(..., ge=0)
+
+
 class OrderActionRequest(BaseModel):
     operator_id: int | None = None
     operator_name: str | None = Field(None, max_length=50)
     remark: str | None = Field(None, max_length=255)
+    factory_preorder_allocations: list[OrderFactoryPreorderAllocationRequest] = Field(default_factory=list)
+    quantity_adjustments: list[OrderPurchaseQuantityAdjustmentRequest] = Field(default_factory=list)
+    warehouse_receipts: list[OrderWarehouseReceiptItemRequest] = Field(default_factory=list)
 
 
 class OrderCreateRequest(BaseModel):
@@ -262,6 +296,7 @@ class BatchOrderItemRequest(BaseModel):
 
 
 class BatchOrderCreateRequest(BaseModel):
+    factory_preorder_request_id: int | None = None
     submit_user_id: int
     submit_user_name: str = Field(..., max_length=50)
     order_date: datetime | None = None
@@ -345,6 +380,8 @@ class OrderDetailResponse(OrderSummary):
     order_items: list[OrderItemResponse] = Field(default_factory=list)
     tracking_numbers: list[OrderTrackingItem] = Field(default_factory=list)
     available_actions: list[OrderActionItem] = Field(default_factory=list)
+    factory_preorder_allocations: list[dict] = Field(default_factory=list)
+    factory_preorder_context: dict | None = None
 
 
 class BatchOrderCreateResponse(BaseModel):

@@ -114,7 +114,16 @@
             {{ formatDateTime(row.order_date) }}
           </template>
         </el-table-column>
-        <el-table-column prop="order_no" label="订单号" min-width="180" />
+        <el-table-column prop="order_no" label="订单号" min-width="200">
+          <template #default="{ row }">
+            <div class="order-no-cell">
+              <span>{{ row.order_no }}</span>
+              <el-tooltip v-if="row.factory_preorder_id" content="备货子订单" placement="top">
+                <span class="factory-preorder-badge">备</span>
+              </el-tooltip>
+            </div>
+          </template>
+        </el-table-column>
         <el-table-column label="产品图片" width="100" align="center">
           <template #default="{ row }">
             <div class="order-list-image-cell">
@@ -185,16 +194,42 @@
       v-model="dialogVisible"
       :title="isEdit ? '编辑订单' : '新建订单'"
       width="1080px"
+      top="2vh"
       class="order-dialog"
       destroy-on-close
-    >
-      <el-form
+      >
+        <el-alert
+          v-if="requestedPreorder"
+          :title="`正在申请使用备货单 ${requestedPreorder.preorder_no} 的现货`"
+          description="请选择目的国家和仓库，系统将自动带入当前可用的 SKU；提交后由采购确认并正式锁定库存。"
+          type="info"
+          :closable="false"
+          show-icon
+          class="preorder-request-tip"
+        />
+        <el-form
         ref="formRef"
         :model="form"
         :rules="formRules"
         label-width="110px"
         status-icon
       >
+        <el-alert
+          v-if="confirmedOrderItemsLocked"
+          title="采购已确认，商品、SKU、颜色和数量已锁定；如需调整请走单独的数量调整流程。"
+          type="warning"
+          :closable="false"
+          show-icon
+          class="confirmed-order-lock-tip"
+        />
+        <el-alert
+          v-else-if="preorderRequestItemsLocked && isEdit"
+          title="该订单由工厂备货单发起，产品、SKU、颜色和国家已固定；数量、仓区和备注仍可修改。"
+          type="info"
+          :closable="false"
+          show-icon
+          class="confirmed-order-lock-tip"
+        />
         <div class="dialog-section">
           <div class="section-title">基础信息</div>
           <el-row :gutter="12" class="base-info-grid">
@@ -217,7 +252,7 @@
                 :filter-method="handleSingleProductFilter"
                 :reserve-keyword="false"
                 :loading="productOptionsLoading"
-                :disabled="!form.country || !form.erp_warehouse_region"
+                :disabled="orderProductFieldsLocked || !form.country || !form.erp_warehouse_region"
                 :placeholder="form.country && form.erp_warehouse_region ? '请选择产品' : '请先选择国家和ERP仓库地区'"
                 class="full-width"
                 @change="handleProductNameChange"
@@ -255,7 +290,7 @@
                 filterable
                 :placeholder="form.product_name ? '请选择 SKU' : '请先选择产品'"
                 class="full-width"
-                :disabled="!form.product_name"
+                :disabled="orderProductFieldsLocked || !form.product_name"
                 @change="handleSkuChange"
               >
                 <el-option
@@ -274,7 +309,7 @@
                 filterable
                 placeholder="请选择颜色"
                 class="full-width"
-                :disabled="!selectedSkuKey"
+                :disabled="orderProductFieldsLocked || !selectedSkuKey"
               >
                 <el-option
                   v-for="item in colorOptions"
@@ -287,7 +322,16 @@
           </el-col>
           <el-col v-if="isEdit && !isMultiItemEdit" :span="12">
             <el-form-item label="数量" prop="quantity">
-              <el-input-number v-model="form.quantity" :min="1" class="full-width" />
+              <el-input-number
+                v-model="form.quantity"
+                :min="1"
+                :max="preorderRequestItemsLocked ? requestedPreorderAvailableQty(form.product_code, form.color) : undefined"
+                :disabled="confirmedOrderItemsLocked"
+                class="full-width"
+              />
+              <small v-if="preorderRequestItemsLocked" class="preorder-quantity-hint">
+                当前备货单可发货数量：{{ requestedPreorderAvailableQty(form.product_code, form.color) }} 件，申请数量不能超过该数量
+              </small>
             </el-form-item>
           </el-col>
           <el-col :span="24">
@@ -310,7 +354,7 @@
           <div class="dialog-section">
             <div class="section-title section-title--inline">
               <span>&#x5546;&#x54c1;&#x660e;&#x7ec6;</span>
-              <div class="order-import-actions">
+              <div v-if="!requestedPreorder" class="order-import-actions">
                 <el-button
                   plain
                   size="small"
@@ -337,7 +381,7 @@
                     导入 Excel
                   </el-button>
                 </el-upload>
-                <el-button type="primary" plain size="small" @click="addOrderItem">&#x65b0;&#x589e;&#x5546;&#x54c1;</el-button>
+                <el-button type="primary" plain size="small" :disabled="orderProductFieldsLocked" @click="addOrderItem">&#x65b0;&#x589e;&#x5546;&#x54c1;</el-button>
               </div>
             </div>
             <div v-if="!form.country || !form.erp_warehouse_region || !form.erp_warehouse_address" class="form-inline-tip">
@@ -347,18 +391,20 @@
               <div v-for="(item, index) in orderItems" :key="index" class="multi-item-card">
                 <div class="multi-item-head">
                   <span>&#x5546;&#x54c1; {{ index + 1 }}</span>
-                  <el-button v-if="orderItems.length > 1" link type="danger" @click="removeOrderItem(index)">&#x5220;&#x9664;</el-button>
+                  <el-button v-if="orderItems.length > 1 && !orderProductFieldsLocked && !requestedPreorder" link type="danger" @click="removeOrderItem(index)">&#x5220;&#x9664;</el-button>
                 </div>
                 <el-row :gutter="16" class="multi-item-grid">
                   <el-col :span="12">
                     <el-form-item label="&#x4ea7;&#x54c1;&#x540d;&#x79f0;" required>
+                      <el-input v-if="requestedPreorder" :model-value="item.product_name" disabled />
                       <el-select
+                        v-else
                         v-model="item.product_name"
                         filterable
                         :filter-method="(keyword) => handleBatchProductFilter(item, keyword)"
                         :reserve-keyword="false"
                         :loading="productOptionsLoading"
-                        :disabled="!form.country || !form.erp_warehouse_region"
+                        :disabled="orderProductFieldsLocked || !form.country || !form.erp_warehouse_region"
                         :placeholder="form.country && form.erp_warehouse_region ? '&#x8bf7;&#x9009;&#x62e9;&#x4ea7;&#x54c1;&#x540d;&#x79f0;' : '&#x8bf7;&#x5148;&#x9009;&#x62e9;&#x56fd;&#x5bb6;&#x548c; ERP &#x4ed3;&#x5e93;&#x5730;&#x533a;'"
                         class="full-width"
                         @change="handleBatchProductNameChange(item)"
@@ -391,12 +437,18 @@
                   </el-col>
                   <el-col :span="12">
                     <el-form-item label="SKU" required>
+                      <el-input
+                        v-if="requestedPreorder"
+                        :model-value="`${item.product_code} / ${item.color}`"
+                        disabled
+                      />
                       <el-select
+                        v-else
                         v-model="item.selectedSkuKey"
                         filterable
                         placeholder="&#x8bf7;&#x9009;&#x62e9; SKU"
                         class="full-width"
-                        :disabled="!item.product_name"
+                        :disabled="orderProductFieldsLocked || !item.product_name"
                         @change="handleBatchSkuChange(item, $event)"
                       >
                         <el-option
@@ -415,7 +467,16 @@
                   </el-col>
                   <el-col :span="12">
                     <el-form-item label="&#x6570;&#x91cf;" required>
-                      <el-input-number v-model="item.quantity" :min="1" class="full-width" />
+                      <el-input-number
+                        v-model="item.quantity"
+                        :min="1"
+                        :max="requestedPreorder ? item.factory_available_qty : undefined"
+                        :disabled="confirmedOrderItemsLocked"
+                        class="full-width"
+                      />
+                      <small v-if="requestedPreorder" class="preorder-quantity-hint">
+                        当前备货单可发货数量：{{ item.factory_available_qty }} 件，申请数量不能超过该数量
+                      </small>
                     </el-form-item>
                   </el-col>
                   <el-col :span="12">
@@ -679,16 +740,16 @@
           </div>
           <div class="action-buttons">
             <el-button
-              v-for="action in availableActions"
+              v-for="action in headerAvailableActions"
               :key="action.code"
               type="primary"
               plain
-              :loading="actionSubmitting"
+              :loading="actionSubmitting || (action.code === 'CONFIRM_PURCHASE' && purchaseConfirmation.saving)"
               @click="submitAction(action)"
             >
               {{ action.label }}
             </el-button>
-            <span v-if="!availableActions.length" class="action-empty">当前状态暂无可执行动作</span>
+            <span v-if="!headerAvailableActions.length" class="action-empty">当前状态暂无其他可执行动作</span>
           </div>
         </div>
 
@@ -699,7 +760,12 @@
               <h3>商品明细</h3>
             </div>
           </div>
-          <el-table :data="detail.order_items?.length ? detail.order_items : [buildFallbackOrderItem(detail)]" size="small" stripe>
+          <el-table
+            :data="detail.order_items?.length ? detail.order_items : [buildFallbackOrderItem(detail)]"
+            size="small"
+            stripe
+            class="order-items-table"
+          >
             <el-table-column type="index" label="#" width="60" />
             <el-table-column label="产品名称" min-width="260">
               <template #default="{ row }">
@@ -727,39 +793,330 @@
                 </div>
               </template>
             </el-table-column>
-            <el-table-column prop="product_code" label="SKU" min-width="140" />
+            <el-table-column prop="product_code" label="SKU" min-width="220" class-name="order-item-sku-cell" />
             <el-table-column prop="color" label="颜色" width="120" />
-            <el-table-column prop="quantity" label="数量" width="100" />
-            <el-table-column v-if="canViewCommercialFields" label="产品单价" width="130" align="right">
+            <el-table-column label="数量" width="130">
               <template #default="{ row }">
-                {{ formatItemUnitPrice(row) }}
+                <div
+                  v-if="purchaseConfirmationRowForOrderItem(row.id)"
+                  class="purchase-confirm-quantity-editor"
+                >
+                  <el-input
+                    :key="`purchase-quantity-${row.id}-${purchaseConfirmationRowForOrderItem(row.id)?.source}-${purchaseConfirmationRowForOrderItem(row.id)?.preorder_item_id || 'none'}-${purchaseConfirmationQuantityMax(purchaseConfirmationRowForOrderItem(row.id))}`"
+                    v-model="row.purchase_confirmation_quantity"
+                    type="number"
+                    :min="1"
+                    :max="purchaseConfirmationQuantityMax(purchaseConfirmationRowForOrderItem(row.id))"
+                    :disabled="purchaseConfirmationQuantityDisabled(purchaseConfirmationRowForOrderItem(row.id))"
+                    @input="updatePurchaseConfirmationQuantity(row.id, $event)"
+                  />
+                  <small v-if="Number(row.purchase_confirmation_quantity || 0) !== Number(row.quantity || 0)">
+                    原需求 {{ row.quantity }} 件
+                  </small>
+                </div>
+                <span v-else>{{ row.quantity }}</span>
+                <div
+                  v-if="row.warehouse_receipt_previous_qty != null && Number(row.warehouse_receipt_previous_qty) !== Number(row.quantity)"
+                  class="purchase-source-sub"
+                >
+                  入仓前 {{ row.warehouse_receipt_previous_qty }} 件
+                </div>
+                <div v-if="row.original_quantity && Number(row.original_quantity) !== Number(row.quantity)" class="purchase-source-sub">
+                  原始 {{ row.original_quantity }} · {{ row.quantity_change_reason || "已调整" }}
+                </div>
               </template>
             </el-table-column>
-            <el-table-column v-if="canViewCommercialFields" label="产品总金额" width="150" align="right">
+            <el-table-column
+              v-if="['OVERSEAS_ARRIVED', 'OVERSEAS_WAREHOUSE_CONFIRMED', 'DOMESTIC_FINISHED'].includes(detail.current_status)"
+              label="海外仓入仓"
+              width="130"
+              align="center"
+            >
               <template #default="{ row }">
+                {{ row.overseas_warehouse_received_qty == null ? "待确认" : `${row.overseas_warehouse_received_qty} 件` }}
+              </template>
+            </el-table-column>
+            <el-table-column v-if="detail.factory_preorder_allocations?.length" label="备货分配" min-width="180">
+              <template #default="{ row }">
+                <div v-if="getOrderItemFactoryAllocations(row.id).length" class="factory-allocation-cell">
+                  <span v-for="allocation in getOrderItemFactoryAllocations(row.id)" :key="allocation.id">
+                    {{ allocation.preorder_no || `备货单 #${allocation.preorder_id}` }} ·
+                    {{ allocation.allocated_qty }} 件 · {{ formatFactoryAllocationStatus(allocation.status) }}
+                  </span>
+                </div>
+                <span v-else>-</span>
+              </template>
+            </el-table-column>
+            <el-table-column v-if="canViewCommercialFields" label="产品单价" width="145" align="right" header-align="right">
+              <template #default="{ row }">
+                <div v-if="calculateItemUnitPrice(row)" class="money-readout">
+                  <span>¥</span>
+                  <strong>{{ calculateItemUnitPrice(row) }}</strong>
+                </div>
+                <span v-else class="money-empty">待填写总金额</span>
+              </template>
+            </el-table-column>
+            <el-table-column v-if="canViewCommercialFields" width="205" align="right" header-align="right">
+              <template #header>
+                <span class="required-amount-heading">
+                  <em v-if="canInlineEditCommercialFields">*</em>
+                  产品总金额
+                </span>
+              </template>
+              <template #default="{ row, $index }">
                 <template v-if="canInlineEditCommercialFields">
-                  <el-input-number
-                    v-model="row.order_amount"
-                    :min="0"
-                    :precision="2"
-                    :controls="false"
-                    size="small"
-                    style="width:110px"
-                    :class="{ 'item-amount-error': confirmItemAmountErrors[row.id || $index] }"
-                    @change="delete confirmItemAmountErrors[row.id || $index]; recalcOrderTotalFromItems()"
-                  />
+                  <div
+                    class="item-amount-editor"
+                    :class="{ 'item-amount-error': confirmItemAmountErrors[getOrderItemAmountErrorKey(row, $index)] }"
+                  >
+                    <div class="item-amount-field">
+                      <span class="item-amount-currency">¥</span>
+                      <el-input
+                        v-model.number="row.order_amount"
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        size="small"
+                        placeholder="请输入金额"
+                        @input="handleDetailItemAmountInput(row, $index, $event)"
+                      />
+                    </div>
+                    <span
+                      v-if="confirmItemAmountErrors[getOrderItemAmountErrorKey(row, $index)]"
+                      class="item-amount-error-text"
+                    >
+                      请填写大于 0 的总金额
+                    </span>
+                  </div>
                 </template>
                 <template v-else>
-                  {{ formatItemAmount(row) }}
+                  <div v-if="row.order_amount != null && Number.isFinite(Number(row.order_amount))" class="money-readout money-readout--total">
+                    <span>¥</span>
+                    <strong>{{ Number(row.order_amount).toFixed(2) }}</strong>
+                  </div>
+                  <span v-else class="money-empty">未填写</span>
                 </template>
               </template>
             </el-table-column>
-            <el-table-column prop="remark" label="备注" min-width="200" show-overflow-tooltip>
+            <el-table-column prop="remark" label="备注" min-width="220">
               <template #default="{ row }">
-                {{ row.remark || "-" }}
+                <div class="detail-item-remark" :class="{ 'detail-item-remark--empty': !row.remark }">
+                  {{ row.remark || "暂无备注" }}
+                </div>
               </template>
             </el-table-column>
           </el-table>
+        </div>
+
+        <div
+          v-if="showPurchaseConfirmationPanel"
+          ref="purchaseConfirmationSectionRef"
+          class="detail-card detail-card-wide purchase-confirm-panel"
+        >
+          <div class="detail-card-head purchase-confirm-panel__head">
+            <div>
+              <span class="detail-card-kicker">采购决策</span>
+              <h3>采购确认与货源分配</h3>
+              <p>已按订单 SKU 和颜色自动检测进行中的工厂备货预付单。</p>
+            </div>
+            <el-tag v-if="!purchaseConfirmation.loading" effect="light" type="primary">
+              {{ purchasePreorderMatchSummary }}
+            </el-tag>
+          </div>
+
+          <div v-if="purchaseConfirmation.loading" class="purchase-source-loading">
+            <el-skeleton :rows="5" animated />
+          </div>
+          <div v-else class="purchase-confirm-list">
+            <section
+              v-for="row in purchaseConfirmation.items"
+              :key="row.order_item_id"
+              class="purchase-confirm-item"
+            >
+              <div class="purchase-confirm-item__top">
+                <div>
+                  <strong>{{ row.product_code }} / {{ row.color }}</strong>
+                  <span>运营需求 {{ row.quantity }} 件</span>
+                </div>
+                <el-radio-group v-model="row.source" @change="handlePurchaseSourceChange(row)">
+                  <el-radio-button value="DIRECT">普通采购</el-radio-button>
+                  <el-radio-button value="PREORDER" :disabled="!row.options.length">工厂备货</el-radio-button>
+                </el-radio-group>
+              </div>
+
+              <template v-if="row.source === 'PREORDER'">
+                <div v-if="!row.options.length" class="purchase-match-empty">
+                  未检测到该 SKU 和颜色对应的进行中工厂备货预付单。
+                </div>
+                <template v-else>
+                  <div class="purchase-match-detected">
+                    检测到 {{ purchaseSupplierGroups(row).length }} 个厂家、{{ row.options.length }} 张进行中预付单；一个业务订单只能选择其中一张备货单。
+                  </div>
+                  <div class="purchase-supplier-groups">
+                    <section
+                      v-for="group in purchaseSupplierGroups(row)"
+                      :key="group.key"
+                      class="purchase-supplier-group"
+                      :class="{
+                        'is-selected': isPurchaseSupplierGroupSelected(row, group),
+                        'is-disabled': isPurchaseSupplierGroupDisabled(row, group)
+                      }"
+                    >
+                      <div
+                        class="purchase-supplier-group__head"
+                        role="button"
+                        :tabindex="isPurchaseSupplierGroupDisabled(row, group) ? -1 : 0"
+                        :aria-pressed="isPurchaseSupplierGroupSelected(row, group)"
+                        :aria-disabled="isPurchaseSupplierGroupDisabled(row, group)"
+                        @click="selectPurchaseSupplierGroup(row, group)"
+                        @keydown.enter="selectPurchaseSupplierGroup(row, group)"
+                        @keydown.space.prevent="selectPurchaseSupplierGroup(row, group)"
+                      >
+                        <div>
+                          <i class="purchase-supplier-radio"></i>
+                          <div><strong>{{ group.name }}</strong><span>{{ group.options.length }} 张备货单 · 可用 {{ group.available }} 件</span></div>
+                        </div>
+                        <el-button
+                          size="small"
+                          :type="isPurchaseSupplierGroupSelected(row, group) ? 'primary' : 'default'"
+                          :disabled="isPurchaseSupplierGroupDisabled(row, group)"
+                          @click.stop="selectPurchaseSupplierGroup(row, group)"
+                        >
+                          {{ purchaseSupplierGroupActionText(row, group) }}
+                        </el-button>
+                      </div>
+                      <div class="purchase-preorder-candidates">
+                        <article
+                          v-for="option in group.options"
+                          :key="option.preorder_item_id"
+                          class="purchase-preorder-candidate"
+                          :class="{
+                            'is-unavailable': purchaseConfirmedAvailableQty(option) <= 0,
+                            'is-selected': isPurchasePreorderOptionSelected(row, option),
+                            'is-disabled': isPurchasePreorderOptionDisabled(row, option)
+                          }"
+                          role="button"
+                          :tabindex="isPurchasePreorderOptionDisabled(row, option) ? -1 : 0"
+                          :aria-pressed="isPurchasePreorderOptionSelected(row, option)"
+                          :aria-disabled="isPurchasePreorderOptionDisabled(row, option)"
+                          @click="selectPurchasePreorderOption(row, option)"
+                          @keydown.enter="selectPurchasePreorderOption(row, option)"
+                          @keydown.space.prevent="selectPurchasePreorderOption(row, option)"
+                        >
+                          <div class="purchase-preorder-candidate__head">
+                            <div class="purchase-preorder-candidate__identity"><i class="purchase-preorder-radio"></i><div><strong>{{ option.preorder_no }}</strong><span>{{ option.expected_completion_date || '未填写预计日期' }}</span></div></div>
+                            <el-tag :type="isPurchasePreorderOptionSelected(row, option) ? 'primary' : 'info'" effect="light" size="small">
+                              {{ isPurchasePreorderOptionSelected(row, option) ? '已选择' : '选择此备货单' }}
+                            </el-tag>
+                          </div>
+                          <div class="purchase-preorder-candidate__metrics">
+                            <div><span>预定</span><strong>{{ option.planned_qty }}</strong></div>
+                            <div><span>已生产</span><strong>{{ option.produced_qty }}</strong></div>
+                            <div><span>锁定</span><strong>{{ option.reserved_qty }}</strong></div>
+                            <div class="is-available is-editable"><span>可分配库存</span><el-input-number v-model="option.confirmed_available_qty" :min="0" :max="purchasePreorderAvailableMax(option)" :controls="false" :disabled="!isPurchasePreorderOptionSelected(row, option)" @click.stop @change="handleConfirmedAvailableQtyChange(row, option)" @blur="handleConfirmedAvailableQtyChange(row, option)" /></div>
+                            <div><span>已发</span><strong>{{ option.shipped_qty }}</strong></div>
+                          </div>
+                        </article>
+                      </div>
+                    </section>
+                  </div>
+                </template>
+              </template>
+              <div class="purchase-confirm-fields purchase-confirm-fields--reason">
+                <label>
+                  <span>数量修改原因</span>
+                  <el-input
+                    v-if="Number(row.allocation_quantity || 0) !== Number(row.quantity || 0)"
+                    v-model.trim="row.quantity_change_reason"
+                    placeholder="选填，例如：工厂本次现货只有 100 件"
+                  />
+                  <div v-else class="purchase-confirm-fields__muted">
+                    本次按原需求 {{ row.quantity }} 件确认
+                  </div>
+                  <small class="purchase-confirm-fields__help">
+                    本次确认数量即为最终订单数量；减少的差额直接放弃，不生成待确认订单。
+                  </small>
+                </label>
+              </div>
+            </section>
+          </div>
+
+          <div class="purchase-confirm-panel__footer">
+            <span>确认后，本次确认数量将作为最终订单数量；如使用工厂备货，库存会同步锁定。</span>
+            <el-button
+              v-if="hasSelectedPreorderSource"
+              type="primary"
+              :loading="purchaseConfirmation.saving"
+              :disabled="purchaseConfirmation.loading"
+              @click="submitPurchaseConfirmation"
+            >
+              确认采购
+            </el-button>
+          </div>
+        </div>
+
+        <div v-if="canViewCommercialFields && detail.factory_preorder_context" class="detail-card detail-card-wide factory-child-panel">
+          <div class="detail-card-head">
+            <div>
+              <span class="detail-card-kicker">工厂备货子订单</span>
+              <h3>{{ detail.factory_preorder_context.preorder_no }}</h3>
+            </div>
+            <div class="factory-parent-summary">
+              <span>{{ detail.factory_preorder_context.supplier_name }}</span>
+              <el-tag :class="getPaymentStatusTagClass(detail.payment_status)" effect="light">
+                子订单：{{ formatPaymentStatusValue(detail.payment_status) }}
+              </el-tag>
+              <el-tag class="factory-payment-tag" effect="plain">
+                工厂父单：{{ formatPaymentStatusValue(detail.factory_preorder_context.factory_payment_status) }}
+              </el-tag>
+            </div>
+          </div>
+          <div class="factory-parent-metrics">
+            <div><span>采购来源</span><strong>{{ formatPurchaseSource(detail.factory_preorder_context.purchase_source) }}</strong></div>
+            <div><span>合同总额</span><strong>{{ detail.factory_preorder_context.total_amount ?? "-" }}</strong></div>
+            <div><span>预付款</span><strong>{{ detail.factory_preorder_context.prepaid_amount ?? "-" }}</strong></div>
+            <div><span>累计付款</span><strong>{{ detail.factory_preorder_context.total_paid_amount ?? "-" }}</strong></div>
+          </div>
+          <el-tabs>
+            <el-tab-pane label="订单锁定">
+              <el-table :data="detail.factory_preorder_context.allocations" size="small" empty-text="暂无锁定记录">
+                <el-table-column prop="product_code" label="SKU" min-width="130" />
+                <el-table-column prop="color" label="颜色" width="100" />
+                <el-table-column prop="allocated_qty" label="锁定数量" width="100" />
+                <el-table-column prop="shipped_qty" label="已发" width="90" />
+                <el-table-column prop="remaining_qty" label="待发" width="90" />
+                <el-table-column label="状态" width="120"><template #default="{ row }">{{ formatFactoryAllocationStatus(row.status) }}</template></el-table-column>
+                <el-table-column prop="warehouse_region" label="目的仓" min-width="160" />
+              </el-table>
+            </el-tab-pane>
+            <el-tab-pane label="生产记录">
+              <el-table :data="detail.factory_preorder_context.productions" size="small" empty-text="暂无生产记录">
+                <el-table-column label="SKU" min-width="150"><template #default="{ row }">{{ formatParentPreorderItem(row.preorder_item_id) }}</template></el-table-column>
+                <el-table-column prop="quantity" label="完成数量" width="100" />
+                <el-table-column label="完成时间" width="180"><template #default="{ row }">{{ formatDateTime(row.completed_at) }}</template></el-table-column>
+                <el-table-column prop="operator_name" label="登记人" width="110" />
+                <el-table-column prop="remark" label="备注" min-width="180" />
+              </el-table>
+            </el-tab-pane>
+            <el-tab-pane label="发货批次">
+              <el-table :data="detail.factory_preorder_context.shipments" size="small" empty-text="暂无发货记录">
+                <el-table-column prop="shipment_no" label="发货批次" min-width="190" />
+                <el-table-column prop="warehouse_region" label="目的仓" min-width="160" />
+                <el-table-column prop="tracking_no" label="物流单号" min-width="160" />
+                <el-table-column label="发货时间" width="180"><template #default="{ row }">{{ formatDateTime(row.shipped_at) }}</template></el-table-column>
+              </el-table>
+            </el-tab-pane>
+            <el-tab-pane label="付款记录">
+              <el-table :data="detail.factory_preorder_context.payments" size="small" empty-text="暂无付款记录">
+                <el-table-column label="类型" width="110"><template #default="{ row }">{{ formatFactoryPaymentType(row.payment_type) }}</template></el-table-column>
+                <el-table-column prop="amount" label="金额" width="130" />
+                <el-table-column label="付款时间" width="180"><template #default="{ row }">{{ formatDateTime(row.paid_at) }}</template></el-table-column>
+                <el-table-column prop="payment_method" label="方式" width="120" />
+                <el-table-column prop="reference_no" label="流水号" min-width="150" />
+                <el-table-column prop="remark" label="备注" min-width="180" />
+              </el-table>
+            </el-tab-pane>
+          </el-tabs>
         </div>
 
         <div class="detail-grid">
@@ -785,38 +1142,42 @@
                 </strong>
               </div>
               <div><span>采购确认</span><strong>{{ detail.purchase_confirm_status === 1 ? "已确认" : "未确认" }}</strong></div>
+              <div v-if="canViewCommercialFields"><span>采购来源</span><strong>{{ formatPurchaseSource(detail.purchase_source) }}</strong></div>
+              <div v-if="canViewCommercialFields && detail.factory_preorder_id"><span>父备货单号</span><strong>{{ detail.factory_preorder_no || `#${detail.factory_preorder_id}` }}</strong></div>
               <div v-if="canViewCommercialFields">
                 <span>供应商/工厂</span>
                 <strong v-if="!canInlineEditCommercialFields">{{ detail.supplier_name || "-" }}</strong>
-                <el-select
-                  v-else
-                  v-model="detail.supplier_name"
-                  filterable
-                  popper-class="shipping-company-dropdown"
-                  placeholder="请选择供应商"
-                  :class="['detail-inline-field', 'detail-inline-select', { 'detail-inline-field-invalid': confirmInlineErrors.supplier }]"
-                  @change="clearConfirmInlineError('supplier')"
-                >
-                  <el-option
-                    v-for="item in formOptions.suppliers"
-                    :key="item.config_key"
-                    :label="item.config_value"
-                    :value="item.config_value"
-                  />
-                </el-select>
+                <section v-else class="detail-inline-control">
+                  <el-select
+                    v-model="detail.supplier_name"
+                    filterable
+                    popper-class="shipping-company-dropdown"
+                    placeholder="请选择供应商"
+                    :disabled="purchaseSupplierLocked"
+                    :class="['detail-inline-field', 'detail-inline-select', { 'detail-inline-field-invalid': confirmInlineErrors.supplier }]"
+                    @change="clearConfirmInlineError('supplier')"
+                  >
+                    <el-option
+                      v-for="item in formOptions.suppliers"
+                      :key="item.config_key"
+                      :label="item.config_value"
+                      :value="item.config_value"
+                    />
+                  </el-select>
+                  <small v-if="purchaseSupplierLocked" class="preorder-supplier-hint">
+                    已使用预付单 {{ selectedPurchasePreorderContext.preorder_no }} 的工厂
+                  </small>
+                  <small v-else-if="confirmInlineErrors.supplier" class="detail-inline-error-text">
+                    请选择供应商/工厂
+                  </small>
+                </section>
               </div>
               <div v-if="canViewCommercialFields">
                 <span>订单金额</span>
-                <strong v-if="!canInlineEditCommercialFields">{{ detail.order_amount ?? "-" }}</strong>
-                <el-input-number
-                  v-else
-                  v-model="detail.order_amount"
-                  :min="0"
-                  :precision="2"
-                  :controls="false"
-                  :class="['detail-inline-field', { 'detail-inline-field-invalid': confirmInlineErrors.amount }]"
-                  @input="clearConfirmInlineError('amount')"
-                />
+                <section class="detail-derived-field">
+                  <strong>{{ formatItemAmount({ order_amount: detail.order_amount }) }}</strong>
+                  <small>由商品明细自动汇总</small>
+                </section>
               </div>
               <div v-if="canViewCommercialFields && !isCrossBorderWarehouse">
                 <span>海运/空运费用</span>
@@ -1444,16 +1805,47 @@
         </el-button>
       </template>
     </el-dialog>
+
+    <el-dialog v-model="warehouseReceiptDialog.visible" title="确认海外仓入仓数量" width="680px">
+      <el-alert
+        title="请按商品填写海外仓实际入仓数量；确认后才能完成订单。"
+        type="info"
+        :closable="false"
+        show-icon
+      />
+      <el-table :data="warehouseReceiptDialog.items" size="small" class="warehouse-receipt-table">
+        <el-table-column prop="product_code" label="SKU" min-width="160" />
+        <el-table-column prop="color" label="颜色" width="100" />
+        <el-table-column prop="ordered_qty" label="订单数量" width="100" align="center" />
+        <el-table-column label="实际入仓数量" width="170" align="center">
+          <template #default="{ row }">
+            <el-input-number v-model="row.received_qty" :min="0" :precision="0" controls-position="right" />
+          </template>
+        </el-table-column>
+      </el-table>
+      <template #footer>
+        <el-button @click="warehouseReceiptDialog.visible = false">取消</el-button>
+        <el-button type="primary" :loading="warehouseReceiptDialog.saving" @click="submitWarehouseReceiptConfirmation">
+          确认入仓数量
+        </el-button>
+      </template>
+    </el-dialog>
+
   </MainLayout>
 </template>
 
 <script setup>
-import { computed, nextTick, onMounted, reactive, ref, watch } from "vue";
+import { computed, h, nextTick, onMounted, reactive, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { ElMessage, ElMessageBox } from "element-plus";
 
 import { getOrderAvailableProducts, getOrderFormOptions } from "../api/config";
 import { getInventoryStocks } from "../api/inventory";
+import {
+  getFactoryPreorder,
+  getFactoryPreorderAvailability,
+  getFactoryPreorderWarehouseOptions
+} from "../api/factoryPreorder";
 import { emitNotificationChanged, markNotificationRead } from "../api/notification";
 import MainLayout from "../layouts/MainLayout.vue";
 import { getTransitSyncLogs, getTransitWarehouseConfigs } from "../api/systemSettings";
@@ -1493,6 +1885,10 @@ const trackingSubmitting = ref(false);
 const trackingDialogSubmitting = ref(false);
 const transferScreenshotSubmitting = ref(false);
 const dialogVisible = ref(false);
+const requestedPreorder = ref(null);
+const requestedPreorderWarehouseOptions = ref([]);
+const editingRequestedPreorderId = ref(null);
+const editingRequestedPreorderCountry = ref("");
 const drawerVisible = ref(false);
 const detailLoading = ref(false);
 const detailLogsLoading = ref(false);
@@ -1501,6 +1897,7 @@ const trackingShippingCompanyKeyword = ref("");
 const trackingDialogShippingCompanyKeyword = ref("");
 const isEdit = ref(false);
 const editingId = ref(null);
+const editingPurchaseConfirmed = ref(false);
 const deletingAttachmentId = ref(null);
 const selectedSkuKey = ref("");
 const singleProductKeyword = ref("");
@@ -1522,9 +1919,11 @@ const DETAIL_EXPANDED_RECORD_COUNT = 10;
 const DETAIL_INITIAL_ATTACHMENT_COUNT = 4;
 const detail = ref(null);
 const currentDetailId = ref(null);
+const purchaseConfirmationSectionRef = ref(null);
 const trackingList = ref([]);
 const trackingSyncingId = ref(null);
 const availableActions = ref([]);
+const warehouseReceiptDialog = reactive({ visible: false, saving: false, items: [] });
 const showCreateTips = ref(true);
 const existingScreenshots = ref([]);
 const pendingScreenshotPreviews = ref([]);
@@ -1601,6 +2000,12 @@ const erpDialog = reactive({
 });
 const erpSyncing = ref(false);
 
+const purchaseConfirmation = reactive({
+  loading: false,
+  saving: false,
+  items: []
+});
+
 const query = reactive({
   page: 1,
   page_size: 50,
@@ -1621,16 +2026,19 @@ let productOptionsRequestToken = 0;
 const WAIT_PURCHASE_CONFIRM_STATUS = "WAIT_PURCHASE_CONFIRM";
 const pendingDetailRequest = ref(null);
 const confirmItemAmountErrors = ref({});
+const confirmItemAmountManualOverrides = ref({});
 const statusOptions = [
   { label: "等待采购确认", value: WAIT_PURCHASE_CONFIRM_STATUS },
   { label: "已下单", value: "CREATED" },
   { label: "排产中", value: "SCHEDULING" },
   { label: "生产中", value: "IN_PRODUCTION" },
+  { label: "待工厂发货", value: "WAIT_FACTORY_SHIPMENT" },
   { label: "现货直发", value: "READY_STOCK_DIRECT" },
   { label: "工厂已发货", value: "FACTORY_SHIPPED" },
   { label: "已到国内仓", value: "ARRIVED_DOMESTIC_WAREHOUSE" },
   { label: "海外已发货", value: "OVERSEAS_SHIPPED" },
   { label: "海外已到仓", value: "OVERSEAS_ARRIVED" },
+  { label: "海外仓入仓已确认", value: "OVERSEAS_WAREHOUSE_CONFIRMED" },
   { label: "已完成", value: "DOMESTIC_FINISHED" },
   { label: "作废申请中", value: "VOID_REQUESTED" },
   { label: "已作废", value: "VOIDED" },
@@ -1664,6 +2072,7 @@ const paymentStatusOptions = [
 ];
 
 function applyFiltersFromRouteQuery() {
+  query.keyword = String(route.query.order_no || route.query.keyword || "").trim();
   query.current_status = String(route.query.current_status || "").trim();
   query.current_statuses = String(route.query.current_statuses || "").trim();
   query.purchase_confirm_status = String(route.query.purchase_confirm_status || "").trim();
@@ -1781,7 +2190,33 @@ function getSkuOptionsForItem(item) {
     color: skuItem.color
   }));
 }
-const countryOptions = computed(() => formOptions.local_countries || []);
+const countryOptions = computed(() => {
+  const items = formOptions.local_countries || [];
+  const requestedCountry = String(
+    requestedPreorder.value?.country || editingRequestedPreorderCountry.value || ""
+  ).trim();
+  const allowedCountries = new Set(
+    requestedPreorderWarehouseOptions.value.map((item) => normalizeSkuKeyPart(item.country))
+  );
+  return items.filter((item) => {
+    const country = String(item.config_value || "").trim();
+    if (requestedCountry && country !== requestedCountry) {
+      return false;
+    }
+    return !requestedPreorder.value || allowedCountries.has(normalizeSkuKeyPart(country));
+  });
+});
+function requestedPreorderLocationAllowed(country, warehouseRegion, warehouseAddress) {
+  if (!requestedPreorder.value) {
+    return true;
+  }
+  const target = [country, warehouseRegion, warehouseAddress].map(normalizeSkuKeyPart).join("|");
+  return requestedPreorderWarehouseOptions.value.some((item) =>
+    [item.country, item.warehouse_region, item.warehouse_address]
+      .map(normalizeSkuKeyPart)
+      .join("|") === target
+  );
+}
 const countryWarehouseOptions = computed(() =>
   countryOptions.value.map((country) => ({
     value: country.config_value,
@@ -1789,7 +2224,9 @@ const countryWarehouseOptions = computed(() =>
     children: (formOptions.warehouse_regions || [])
       .filter((item) => String(item.country_value || "").trim() === String(country.config_value || "").trim())
       .map((item) => {
-        const addresses = parseWarehouseAddresses(item.warehouse_address);
+        const addresses = parseWarehouseAddresses(item.warehouse_address).filter((address) =>
+          requestedPreorderLocationAllowed(country.config_value, item.config_value, address)
+        );
         return {
           value: item.config_value,
           label: item.config_value,
@@ -1799,6 +2236,7 @@ const countryWarehouseOptions = computed(() =>
           }))
         };
       })
+      .filter((item) => item.children.length)
   }))
 );
 const countryWarehouseProps = {
@@ -1886,6 +2324,42 @@ const showTransitErpSyncAction = computed(() => showErpActions.value && matchedT
 const canInlineEditCommercialFields = computed(
   () => canManageCommercialFields.value && detail.value?.purchase_confirm_status !== 1
 );
+const selectedPurchasePreorderContext = computed(() => {
+  for (const row of purchaseConfirmation.items || []) {
+    if (row.source !== "PREORDER") {
+      continue;
+    }
+    const option = (row.options || []).find(
+      (item) => Number(item.preorder_item_id) === Number(row.preorder_item_id)
+    );
+    if (option) {
+      return option;
+    }
+  }
+  return null;
+});
+const purchaseSupplierLocked = computed(
+  () => canInlineEditCommercialFields.value && Boolean(selectedPurchasePreorderContext.value?.supplier_name)
+);
+const showPurchaseConfirmationPanel = computed(
+  () =>
+    canManageCommercialFields.value &&
+    detail.value?.purchase_confirm_status !== 1 &&
+    availableActions.value.some((action) => action.code === "CONFIRM_PURCHASE")
+);
+const hasSelectedPreorderSource = computed(
+  () => purchaseConfirmation.items.some((item) => item.source === "PREORDER")
+);
+const headerAvailableActions = computed(() =>
+  availableActions.value.filter(
+    (action) => action.code !== "CONFIRM_PURCHASE" || !hasSelectedPreorderSource.value
+  )
+);
+const purchasePreorderMatchSummary = computed(() => {
+  const matched = purchaseConfirmation.items.reduce((total, item) => total + Number(item.options?.length || 0), 0);
+  const available = purchaseConfirmation.items.reduce((total, item) => total + purchaseAvailableOptions(item).length, 0);
+  return matched ? `检测到 ${matched} 张，可分配 ${available} 张` : "未检测到匹配预付单";
+});
 
 const canInlineEditPaymentStatus = computed(
   () =>
@@ -1928,8 +2402,17 @@ const canManageTracking = computed(() => hasAnyRole(["admin", "purchaser"]));
 const trackingLocked = computed(() => canManageTracking.value && detail.value?.purchase_confirm_status !== 1);
 const showTrackingLockedTip = computed(() => trackingLocked.value);
 const isMultiItemEdit = computed(() => isEdit.value && editingItemCount.value > 1);
+const confirmedOrderItemsLocked = computed(() => isEdit.value && editingPurchaseConfirmed.value);
+const preorderRequestItemsLocked = computed(
+  () => Boolean(requestedPreorder.value || (isEdit.value && editingRequestedPreorderId.value))
+);
+const orderProductFieldsLocked = computed(
+  () => confirmedOrderItemsLocked.value || preorderRequestItemsLocked.value
+);
 const canUseOrderImport = computed(
-  () => Boolean(form.country && form.erp_warehouse_region && form.erp_warehouse_address)
+  () => !requestedPreorder.value
+    && !orderProductFieldsLocked.value
+    && Boolean(form.country && form.erp_warehouse_region && form.erp_warehouse_address)
 );
 
 const validateCountryWarehouseSelection = (_rule, _value, callback) => {
@@ -2137,6 +2620,9 @@ async function refreshOrderItemInventory(item) {
 }
 
 function refreshAllOrderItemInventories() {
+  if (requestedPreorder.value) {
+    return;
+  }
   orderItems.value.forEach((item) => {
     refreshOrderItemInventory(item);
   });
@@ -2220,9 +2706,11 @@ function handleCountryWarehousePathChange(value) {
   selectedCountryWarehousePath.value = nextPath;
   resetAvailableProductOptions();
   clearSingleProductSelection();
-  clearAllOrderItemProductSelections();
-  if (form.country && form.erp_warehouse_region && form.erp_warehouse_address) {
-    fetchAvailableProductOptions();
+  if (!requestedPreorder.value) {
+    clearAllOrderItemProductSelections();
+    if (form.country && form.erp_warehouse_region && form.erp_warehouse_address) {
+      fetchAvailableProductOptions();
+    }
   }
   formRef.value?.validateField?.("country").catch?.(() => {});
 }
@@ -2233,6 +2721,10 @@ function resetForm() {
   resetAvailableProductOptions();
   selectedSkuKey.value = "";
   editingItemCount.value = 1;
+  editingPurchaseConfirmed.value = false;
+  editingRequestedPreorderId.value = null;
+  editingRequestedPreorderCountry.value = "";
+  requestedPreorderWarehouseOptions.value = [];
   orderItems.value = [createDefaultOrderItem()];
   editTransferScreenshots.value = [];
   deletingTransferScreenshotId.value = null;
@@ -2319,11 +2811,13 @@ function formatStatus(status) {
     CREATED: "已下单",
     SCHEDULING: "排产中",
     IN_PRODUCTION: "生产中",
+    WAIT_FACTORY_SHIPMENT: "待工厂发货",
     READY_STOCK_DIRECT: "现货直发",
     FACTORY_SHIPPED: "工厂已发货",
     ARRIVED_DOMESTIC_WAREHOUSE: "已到国内仓",
     OVERSEAS_SHIPPED: "海外已发货",
     OVERSEAS_ARRIVED: "海外已到仓",
+    OVERSEAS_WAREHOUSE_CONFIRMED: "海外仓入仓已确认",
     DOMESTIC_FINISHED: "已完成",
     VOID_REQUESTED: "作废申请中",
     VOIDED: "已作废",
@@ -2345,11 +2839,13 @@ function getStatusTagClass(status) {
     CREATED: "status-tag status-tag--created",
     SCHEDULING: "status-tag status-tag--scheduling",
     IN_PRODUCTION: "status-tag status-tag--production",
+    WAIT_FACTORY_SHIPMENT: "status-tag status-tag--waiting-factory-shipment",
     READY_STOCK_DIRECT: "status-tag status-tag--ready",
     FACTORY_SHIPPED: "status-tag status-tag--factory-shipped",
     ARRIVED_DOMESTIC_WAREHOUSE: "status-tag status-tag--domestic-arrived",
     OVERSEAS_SHIPPED: "status-tag status-tag--overseas-shipped",
     OVERSEAS_ARRIVED: "status-tag status-tag--overseas-arrived",
+    OVERSEAS_WAREHOUSE_CONFIRMED: "status-tag status-tag--overseas-arrived",
     DOMESTIC_FINISHED: "status-tag status-tag--finished",
     VOID_REQUESTED: "status-tag status-tag--void-requested",
     VOIDED: "status-tag status-tag--voided",
@@ -2627,16 +3123,18 @@ function buildFallbackOrderItem(order) {
   };
 }
 
-function formatItemUnitPrice(row) {
-  const amt = Number(row?.order_amount);
-  const qty = Number(row?.quantity);
-  if (!amt || !qty || qty <= 0) return "-";
-  return `¥ ${(amt / qty).toFixed(2)}`;
+function calculateItemUnitPrice(row) {
+  const amount = Number(row?.order_amount);
+  const quantity = Number(row?.purchase_confirmation_quantity || row?.quantity);
+  if (!Number.isFinite(amount) || amount <= 0 || !Number.isFinite(quantity) || quantity <= 0) {
+    return "";
+  }
+  return (amount / quantity).toFixed(2);
 }
 
 function formatItemAmount(row) {
   const amt = Number(row?.order_amount);
-  if (!amt) return "-";
+  if (row?.order_amount == null || !Number.isFinite(amt)) return "-";
   return `¥ ${amt.toFixed(2)}`;
 }
 
@@ -2644,6 +3142,66 @@ function recalcOrderTotalFromItems() {
   if (!detail.value?.order_items?.length) return;
   const total = detail.value.order_items.reduce((sum, item) => sum + (Number(item.order_amount) || 0), 0);
   detail.value.order_amount = total > 0 ? total : null;
+}
+
+function getOrderItemAmountErrorKey(row, index) {
+  return row?.id != null ? String(row.id) : `index-${index}`;
+}
+
+function handleDetailItemAmountInput(row, index, value) {
+  const errorKey = getOrderItemAmountErrorKey(row, index);
+  const confirmationRow = purchaseConfirmationRowForOrderItem(row?.id);
+  if (confirmationRow?.source === "PREORDER") {
+    confirmItemAmountManualOverrides.value = {
+      ...confirmItemAmountManualOverrides.value,
+      [errorKey]: true
+    };
+  }
+  if (Number(value || 0) > 0 && confirmItemAmountErrors.value[errorKey]) {
+    const nextErrors = { ...confirmItemAmountErrors.value };
+    delete nextErrors[errorKey];
+    confirmItemAmountErrors.value = nextErrors;
+  }
+  recalcOrderTotalFromItems();
+}
+
+function resetFactoryPreorderItemAmountOverride(row) {
+  const detailItemIndex = (detail.value?.order_items || []).findIndex(
+    (item) => Number(item.id) === Number(row?.order_item_id)
+  );
+  if (detailItemIndex < 0) return;
+  const detailItem = detail.value.order_items[detailItemIndex];
+  const errorKey = getOrderItemAmountErrorKey(detailItem, detailItemIndex);
+  if (!confirmItemAmountManualOverrides.value[errorKey]) return;
+  const nextOverrides = { ...confirmItemAmountManualOverrides.value };
+  delete nextOverrides[errorKey];
+  confirmItemAmountManualOverrides.value = nextOverrides;
+}
+
+function syncFactoryPreorderItemAmount(row) {
+  if (row?.source !== "PREORDER") return;
+  const selectedOptions = (row?.options || []).filter((option) => Number(option.allocation_quantity || 0) > 0);
+  if (!selectedOptions.length || selectedOptions.some((option) => option.unit_price == null)) return;
+  const detailItemIndex = (detail.value?.order_items || []).findIndex(
+    (item) => Number(item.id) === Number(row?.order_item_id)
+  );
+  if (detailItemIndex < 0) return;
+  const detailItem = detail.value.order_items[detailItemIndex];
+  const errorKey = getOrderItemAmountErrorKey(detailItem, detailItemIndex);
+  if (confirmItemAmountManualOverrides.value[errorKey]) return;
+  const amount = selectedOptions.reduce(
+    (total, option) => total + Number(option.allocation_quantity || 0) * Number(option.unit_price || 0),
+    0
+  );
+  detailItem.order_amount = amount > 0
+    ? Math.round((amount + Number.EPSILON) * 100) / 100
+    : null;
+  if (Number(detailItem.order_amount || 0) > 0 && confirmItemAmountErrors.value[errorKey]) {
+    const nextErrors = { ...confirmItemAmountErrors.value };
+    delete nextErrors[errorKey];
+    confirmItemAmountErrors.value = nextErrors;
+  }
+  recalcOrderTotalFromItems();
 }
 
 function getFirstSummaryValue(value) {
@@ -2865,9 +3423,10 @@ async function refreshDetailState(orderId, requestToken = detailRequestToken) {
   detail.value = detailResponse;
   confirmInlineErrors.supplier = false;
   confirmInlineErrors.amount = false;
-    confirmInlineErrors.firstLegFee = false;
-  if (canInlineEditCommercialFields.value && detail.value.order_amount == null) {
-    detail.value.order_amount = 0;
+  confirmInlineErrors.firstLegFee = false;
+  confirmItemAmountManualOverrides.value = {};
+  if (canInlineEditCommercialFields.value) {
+    recalcOrderTotalFromItems();
   }
   trackingList.value = detailResponse.tracking_numbers || [];
   availableActions.value = detailResponse.available_actions || [];
@@ -2877,6 +3436,11 @@ async function refreshDetailState(orderId, requestToken = detailRequestToken) {
 async function loadDetailDrawerContent(orderId, requestToken) {
   try {
     await refreshDetailState(orderId, requestToken);
+    if (showPurchaseConfirmationPanel.value) {
+      await loadPurchaseConfirmation(orderId, requestToken);
+    } else {
+      purchaseConfirmation.items = [];
+    }
     fetchDetailLogs(orderId, requestToken);
     if (canManageErpFields.value) {
       fetchTransitDetailLogs(orderId, requestToken);
@@ -3062,6 +3626,7 @@ function openCreateDialog() {
   isEdit.value = false;
   editingId.value = null;
   deletingAttachmentId.value = null;
+  requestedPreorder.value = null;
   resetForm();
   resetScreenshotState();
   form.order_date = new Date().toISOString().slice(0, 19);
@@ -3075,10 +3640,75 @@ function openCreateDialog() {
   dialogVisible.value = true;
 }
 
+function applyRequestedPreorderItems() {
+  if (!requestedPreorder.value) {
+    return;
+  }
+  const availableItems = (requestedPreorder.value.items || []).filter((item) => Number(item.available_qty || 0) > 0);
+  orderItems.value = availableItems.map((item) => ({
+    ...createDefaultOrderItem(),
+    product_name: item.product_name,
+    selectedSkuKey: buildSkuKey(item.product_code, item.color),
+    product_code: item.product_code,
+    goods_name: item.goods_name || item.product_name,
+    color: item.color,
+    quantity: 1,
+    factory_available_qty: Number(item.available_qty || 0)
+  }));
+}
+
+function requestedPreorderAvailableQty(productCode, color) {
+  const targetKey = buildSkuKey(productCode, color);
+  const item = (requestedPreorder.value?.items || []).find(
+    (row) => buildSkuKey(row.product_code, row.color) === targetKey
+  );
+  return Number(item?.available_qty || 0);
+}
+
+async function openFactoryPreorderRequestFromRoute() {
+  const preorderId = Number(route.query.factory_preorder_request_id || 0);
+  if (!preorderId) {
+    return;
+  }
+  const [preorder, warehouseOptions] = await Promise.all([
+    getFactoryPreorder(preorderId),
+    getFactoryPreorderWarehouseOptions(preorderId)
+  ]);
+  const availableItems = (preorder.items || []).filter((item) => Number(item.available_qty || 0) > 0);
+  const nextQuery = { ...route.query };
+  delete nextQuery.factory_preorder_request_id;
+  if (!availableItems.length) {
+    await router.replace({ path: route.path, query: nextQuery });
+    ElMessage.warning("当前备货单没有可申请的现货");
+    return;
+  }
+  if (!warehouseOptions.length) {
+    await router.replace({ path: route.path, query: nextQuery });
+    ElMessage.warning("当前备货单的 SKU 没有共同可用的国家仓区");
+    return;
+  }
+  openCreateDialog();
+  requestedPreorder.value = preorder;
+  requestedPreorderWarehouseOptions.value = warehouseOptions;
+  form.remark = `申请使用备货单 ${preorder.preorder_no} 的现货`;
+  applyRequestedPreorderItems();
+  await router.replace({ path: route.path, query: nextQuery });
+}
+
 async function openEditDialog(row) {
   const editDetail = await getOrderDetail(row.id);
+  requestedPreorder.value = null;
   isEdit.value = true;
   editingId.value = row.id;
+  editingPurchaseConfirmed.value = Number(editDetail.purchase_confirm_status || 0) === 1;
+  editingRequestedPreorderId.value = editDetail.requested_factory_preorder_id || null;
+  editingRequestedPreorderCountry.value = editingRequestedPreorderId.value ? editDetail.country : "";
+  if (editingRequestedPreorderId.value) {
+    [requestedPreorder.value, requestedPreorderWarehouseOptions.value] = await Promise.all([
+      getFactoryPreorder(editingRequestedPreorderId.value),
+      getFactoryPreorderWarehouseOptions(editingRequestedPreorderId.value)
+    ]);
+  }
   deletingAttachmentId.value = null;
   editingItemCount.value = editDetail.item_count || editDetail.order_items?.length || 1;
   resetScreenshotState();
@@ -3115,7 +3745,8 @@ async function openEditDialog(row) {
     remark: item.remark || "",
     inventory_qty: null,
     inventory_loading: false,
-    inventory_request_id: 0
+    inventory_request_id: 0,
+    factory_available_qty: requestedPreorderAvailableQty(item.product_code, item.color)
   }));
   await fetchAvailableProductOptions();
   if (!canManageCommercialFields.value) {
@@ -3175,6 +3806,8 @@ async function handleDetailDrawerOpened() {
 
 function handleDetailDrawerClosed() {
   pendingDetailRequest.value = null;
+  purchaseConfirmation.items = [];
+  purchaseConfirmation.loading = false;
 }
 
 async function openOrderDetailFromRouteQuery() {
@@ -3197,6 +3830,500 @@ async function openOrderDetailFromRouteQuery() {
 
   await openDetailDrawer({ id: orderId });
   router.replace({ path: "/orders" });
+}
+
+function getOrderItemFactoryAllocations(orderItemId) {
+  return (detail.value?.factory_preorder_allocations || []).filter(
+    (item) => Number(item.order_item_id) === Number(orderItemId)
+  );
+}
+
+function formatFactoryAllocationStatus(status) {
+  return {
+    RESERVED: "待发货",
+    PARTIAL_SHIPPED: "部分发货",
+    SHIPPED: "已发货",
+    RELEASED: "锁定已取消"
+  }[status] || status;
+}
+
+function formatPurchaseSource(source) {
+  return {
+    DIRECT_PURCHASE: "普通采购",
+    FACTORY_PREORDER: "工厂备货",
+    MIXED: "备货 + 普通采购"
+  }[source] || (source ? source : "待采购确认");
+}
+
+function formatFactoryPaymentType(type) {
+  return { PREPAYMENT: "预付款", BALANCE: "尾款", REFUND: "退款" }[type] || type;
+}
+
+function formatParentPreorderItem(preorderItemId) {
+  const item = (detail.value?.factory_preorder_context?.items || []).find(
+    (row) => Number(row.id) === Number(preorderItemId)
+  );
+  return item ? `${item.product_code} / ${item.color}` : "-";
+}
+
+function normalizePurchaseSupplierKey(value) {
+  return String(value || "").trim().toLowerCase();
+}
+
+function purchaseSupplierGroups(row) {
+  const groups = new Map();
+  (row?.options || []).forEach((option) => {
+    const name = String(option.supplier_name || "未填写工厂").trim();
+    const key = normalizePurchaseSupplierKey(name);
+    if (!groups.has(key)) {
+      groups.set(key, { key, name, options: [], available: 0 });
+    }
+    const group = groups.get(key);
+    group.options.push(option);
+    group.available += purchaseConfirmedAvailableQty(option);
+  });
+  return Array.from(groups.values());
+}
+
+function isPurchaseSupplierGroupSelected(row, group) {
+  return normalizePurchaseSupplierKey(row?.selected_supplier_name) === group.key;
+}
+
+function selectedPurchaseSupplierKeyExcept(excludedRow) {
+  for (const row of purchaseConfirmation.items || []) {
+    if (row === excludedRow || row.source !== "PREORDER") continue;
+    const option = selectedPurchasePreorderOption(row);
+    if (option) return normalizePurchaseSupplierKey(option.supplier_name);
+  }
+  return "";
+}
+
+function selectedPurchasePreorderIdExcept(excludedRow) {
+  for (const row of purchaseConfirmation.items || []) {
+    if (row === excludedRow || row.source !== "PREORDER") continue;
+    const option = selectedPurchasePreorderOption(row);
+    if (option) return Number(option.preorder_id);
+  }
+  return null;
+}
+
+function isPurchaseSupplierGroupDisabled(row, group) {
+  const otherSupplierKey = selectedPurchaseSupplierKeyExcept(row);
+  const otherPreorderId = selectedPurchasePreorderIdExcept(row);
+  return Boolean(
+    (otherSupplierKey && otherSupplierKey !== group.key) ||
+    (otherPreorderId && !group.options.some((option) => Number(option.preorder_id) === otherPreorderId))
+  );
+}
+
+function purchaseSupplierGroupActionText(row, group) {
+  if (isPurchaseSupplierGroupSelected(row, group)) return "已选择此厂家";
+  return isPurchaseSupplierGroupDisabled(row, group) ? "不可与已选厂家混用" : "选择此厂家";
+}
+
+function purchaseConfirmedAvailableQty(option) {
+  return Math.max(0, Number(option?.confirmed_available_qty ?? option?.available_qty ?? 0));
+}
+
+function purchasePreorderAvailableMax(option) {
+  return Math.max(
+    0,
+    Number(option?.planned_qty || 0) - Number(option?.reserved_qty || 0) - Number(option?.shipped_qty || 0)
+  );
+}
+
+function purchaseAvailableOptions(row) {
+  return (row?.options || []).filter((option) => purchaseConfirmedAvailableQty(option) > 0);
+}
+
+function selectedPurchaseSupplierOptions(row) {
+  const selected = selectedPurchasePreorderOption(row);
+  return selected ? [selected] : [];
+}
+
+function purchaseAllocatedQuantity(row) {
+  return (row?.options || []).reduce((total, option) => total + Math.max(0, Number(option.allocation_quantity || 0)), 0);
+}
+
+function autoAllocatePurchasePreorders(row) {
+  const selectedOption = selectedPurchasePreorderOption(row);
+  (row?.options || []).forEach((option) => { option.allocation_quantity = 0; });
+  if (selectedOption) {
+    selectedOption.allocation_quantity = Math.min(
+      Math.max(0, Number(row?.allocation_quantity || 0)),
+      purchaseConfirmedAvailableQty(selectedOption)
+    );
+  }
+  syncFactoryPreorderItemAmount(row);
+  syncSupplierFromSelectedPreorder();
+}
+
+function selectPurchaseSupplierGroup(row, group) {
+  if (isPurchaseSupplierGroupDisabled(row, group)) {
+    return;
+  }
+  const requiredPreorderId = selectedPurchasePreorderIdExcept(row);
+  const selectedOption = group.options.find((option) => Number(option.preorder_id) === requiredPreorderId)
+    || group.options.find((option) => purchaseConfirmedAvailableQty(option) > 0)
+    || group.options[0];
+  if (!selectedOption) return;
+  resetFactoryPreorderItemAmountOverride(row);
+  row.selected_supplier_name = group.name;
+  row.source = "PREORDER";
+  row.preorder_item_id = selectedOption.preorder_item_id;
+  row.allocation_quantity = Math.min(Number(row.quantity || 0), purchaseConfirmedAvailableQty(selectedOption));
+  autoAllocatePurchasePreorders(row);
+  syncDetailPurchaseConfirmationQuantity(row);
+}
+
+function isPurchasePreorderOptionSelected(row, option) {
+  return Number(row?.preorder_item_id) === Number(option?.preorder_item_id);
+}
+
+function isPurchasePreorderOptionDisabled(row, option) {
+  const otherSupplierKey = selectedPurchaseSupplierKeyExcept(row);
+  const otherPreorderId = selectedPurchasePreorderIdExcept(row);
+  return Boolean(
+    (otherSupplierKey && otherSupplierKey !== normalizePurchaseSupplierKey(option?.supplier_name)) ||
+    (otherPreorderId && Number(option?.preorder_id) !== otherPreorderId)
+  );
+}
+
+function selectPurchasePreorderOption(row, option) {
+  if (isPurchasePreorderOptionDisabled(row, option) || isPurchasePreorderOptionSelected(row, option)) {
+    return;
+  }
+  resetFactoryPreorderItemAmountOverride(row);
+  row.preorder_item_id = option.preorder_item_id;
+  row.selected_supplier_name = option.supplier_name;
+  row.source = "PREORDER";
+  row.allocation_quantity = Math.min(Number(row.quantity || 0), purchaseConfirmedAvailableQty(option));
+  autoAllocatePurchasePreorders(row);
+  syncDetailPurchaseConfirmationQuantity(row);
+}
+
+function handleConfirmedAvailableQtyChange(row, option) {
+  option.confirmed_available_qty = Math.min(
+    purchasePreorderAvailableMax(option),
+    purchaseConfirmedAvailableQty(option)
+  );
+  option.allocation_quantity = Math.min(
+    Number(option.allocation_quantity || 0),
+    option.confirmed_available_qty
+  );
+  if (row.source === "PREORDER" && isPurchasePreorderOptionSelected(row, option)) {
+    const currentAllocation = Number(row.allocation_quantity || 0);
+    row.allocation_quantity = Math.min(
+      currentAllocation > 0 ? currentAllocation : Number(row.quantity || 0),
+      purchaseAllocationMax(row)
+    );
+    autoAllocatePurchasePreorders(row);
+    syncDetailPurchaseConfirmationQuantity(row);
+  }
+}
+
+function selectedPurchasePreorderOption(row) {
+  return (row?.options || []).find(
+    (item) => Number(item.preorder_item_id) === Number(row?.preorder_item_id)
+  ) || null;
+}
+
+function purchaseAllocationMax(row) {
+  const available = selectedPurchaseSupplierOptions(row).reduce(
+    (total, option) => total + purchaseConfirmedAvailableQty(option),
+    0
+  );
+  return Math.max(0, Math.min(Number(row?.quantity || 0), available));
+}
+
+function purchaseConfirmationQuantityMax(row) {
+  if (row?.source === "PREORDER") {
+    return purchaseAllocationMax(row);
+  }
+  return 999999999;
+}
+
+function purchaseConfirmationQuantityDisabled(row) {
+  return row?.source === "PREORDER" && purchaseAllocationMax(row) <= 0;
+}
+
+function purchaseConfirmationRowForOrderItem(orderItemId) {
+  return purchaseConfirmation.items.find((item) => Number(item.order_item_id) === Number(orderItemId)) || null;
+}
+
+function syncDetailPurchaseConfirmationQuantity(row) {
+  const detailItem = (detail.value?.order_items || []).find(
+    (item) => Number(item.id) === Number(row?.order_item_id)
+  );
+  if (detailItem) {
+    detailItem.purchase_confirmation_quantity = Number(row?.allocation_quantity || detailItem.quantity || 1);
+  }
+}
+
+function updatePurchaseConfirmationQuantity(orderItemId, value) {
+  const row = purchaseConfirmationRowForOrderItem(orderItemId);
+  if (!row) {
+    return;
+  }
+  const numericValue = Number(value);
+  if (!Number.isFinite(numericValue) || numericValue < 1) {
+    return;
+  }
+  const nextValue = Math.floor(numericValue);
+  row.allocation_quantity = row.source === "PREORDER"
+    ? Math.min(nextValue, purchaseAllocationMax(row))
+    : nextValue;
+  if (row.source === "PREORDER") {
+    autoAllocatePurchasePreorders(row);
+  }
+  syncDetailPurchaseConfirmationQuantity(row);
+  syncFactoryPreorderItemAmount(row);
+}
+
+function handlePurchaseSourceChange(row) {
+  if (row.source === "DIRECT") {
+    resetFactoryPreorderItemAmountOverride(row);
+    row.preorder_item_id = null;
+    row.selected_supplier_name = "";
+    (row.options || []).forEach((option) => { option.allocation_quantity = 0; });
+    if (Number(row.allocation_quantity || 0) < 1) {
+      row.allocation_quantity = Number(row.quantity || 1);
+    }
+    syncDetailPurchaseConfirmationQuantity(row);
+    syncSupplierFromSelectedPreorder();
+    return;
+  }
+  const groups = purchaseSupplierGroups(row);
+  const firstAvailable = groups.find((group) => !isPurchaseSupplierGroupDisabled(row, group));
+  resetFactoryPreorderItemAmountOverride(row);
+  if (firstAvailable) {
+    selectPurchaseSupplierGroup(row, firstAvailable);
+  } else {
+    row.source = "DIRECT";
+  }
+}
+
+function syncSupplierFromSelectedPreorder() {
+  const option = selectedPurchasePreorderContext.value;
+  if (!option?.supplier_name || !detail.value) {
+    return;
+  }
+  detail.value.supplier_name = option.supplier_name;
+  clearConfirmInlineError("supplier");
+}
+
+function buildPurchaseSelectionSnapshot() {
+  return purchaseConfirmation.items.map((item) => ({
+    product_code: item.product_code,
+    color: item.color,
+    source: item.source,
+    preorder_item_id: item.preorder_item_id,
+    selected_supplier_name: item.selected_supplier_name,
+    allocation_quantity: item.allocation_quantity,
+    quantity_change_reason: item.quantity_change_reason,
+    option_available_quantities: Object.fromEntries(
+      (item.options || []).map((option) => [option.preorder_item_id, purchaseConfirmedAvailableQty(option)])
+    ),
+    option_allocation_quantities: Object.fromEntries(
+      (item.options || []).map((option) => [option.preorder_item_id, Number(option.allocation_quantity || 0)])
+    )
+  }));
+}
+
+async function loadPurchaseConfirmation(orderId, requestToken = detailRequestToken, selectionSnapshot = []) {
+  purchaseConfirmation.loading = true;
+  try {
+    const response = await getFactoryPreorderAvailability(currentDetailId.value);
+    if (requestToken !== detailRequestToken || currentDetailId.value !== orderId) {
+      return;
+    }
+    purchaseConfirmation.items = (response.items || []).map((item, index) => {
+      const saved = selectionSnapshot[index];
+      const savedMatches =
+        saved &&
+        String(saved.product_code || "").trim().toLowerCase() === String(item.product_code || "").trim().toLowerCase() &&
+        String(saved.color || "").trim().toLowerCase() === String(item.color || "").trim().toLowerCase();
+      const options = (item.options || []).map((option) => ({
+        ...option,
+        confirmed_available_qty: savedMatches
+          ? Number(saved.option_available_quantities?.[option.preorder_item_id] ?? option.available_qty ?? 0)
+          : Number(option.available_qty || 0),
+        allocation_quantity: savedMatches
+          ? Number(saved.option_allocation_quantities?.[option.preorder_item_id] || 0)
+          : 0
+      }));
+      const restorePreorder = Boolean(
+        savedMatches &&
+        saved.source === "PREORDER" &&
+        options.some((option) => Number(option.preorder_item_id) === Number(saved.preorder_item_id))
+      );
+      return {
+        ...item,
+        options,
+        available_options: options.filter((option) => purchaseConfirmedAvailableQty(option) > 0),
+        source: restorePreorder ? "PREORDER" : "DIRECT",
+        preorder_item_id: restorePreorder ? saved.preorder_item_id : null,
+        selected_supplier_name: restorePreorder ? saved.selected_supplier_name || "" : "",
+        allocation_quantity: restorePreorder
+          ? Math.min(Math.max(1, Number(saved.allocation_quantity || item.quantity || 1)), Number(item.quantity || 0))
+          : savedMatches
+            ? Math.max(1, Number(saved.allocation_quantity || item.quantity || 1))
+            : Number(item.quantity || 1),
+        quantity_change_reason: savedMatches ? saved.quantity_change_reason || "" : ""
+      };
+    });
+    purchaseConfirmation.items.forEach(syncDetailPurchaseConfirmationQuantity);
+    syncSupplierFromSelectedPreorder();
+  } finally {
+    if (requestToken === detailRequestToken && currentDetailId.value === orderId) {
+      purchaseConfirmation.loading = false;
+    }
+  }
+}
+
+function validatePurchaseConfirmationItems() {
+  const invalidQuantity = purchaseConfirmation.items.find(
+    (item) => !Number.isInteger(Number(item.allocation_quantity)) || Number(item.allocation_quantity) < 1
+  );
+  if (invalidQuantity) {
+    ElMessage.warning(`请检查 ${invalidQuantity.product_code} / ${invalidQuantity.color} 的确认数量`);
+    return false;
+  }
+  const invalidItem = purchaseConfirmation.items.find(
+    (item) =>
+      item.source === "PREORDER" &&
+      (!item.selected_supplier_name ||
+        !selectedPurchasePreorderOption(item) ||
+        Number(item.allocation_quantity || 0) < 1 ||
+        Number(item.allocation_quantity || 0) > purchaseAllocationMax(item) ||
+        purchaseAllocatedQuantity(item) !== Number(item.allocation_quantity || 0))
+  );
+  if (invalidItem) {
+    ElMessage.warning(`请检查 ${invalidItem.product_code} / ${invalidItem.color} 的备货分配数量`);
+    return false;
+  }
+  const selectedSupplierKeys = new Set(
+    purchaseConfirmation.items
+      .filter((item) => item.source === "PREORDER")
+      .flatMap((item) => (item.options || []).filter((option) => Number(option.allocation_quantity || 0) > 0))
+      .map((option) => normalizePurchaseSupplierKey(option.supplier_name))
+      .filter(Boolean)
+  );
+  if (selectedSupplierKeys.size > 1) {
+    ElMessage.warning("一个业务订单只能使用同一厂家，请勿混合不同厂家的备货单");
+    return false;
+  }
+  const selectedPreorderIds = new Set(
+    purchaseConfirmation.items
+      .filter((item) => item.source === "PREORDER")
+      .map((item) => selectedPurchasePreorderOption(item)?.preorder_id)
+      .filter((value) => value != null)
+      .map(Number)
+  );
+  if (selectedPreorderIds.size > 1) {
+    ElMessage.warning("一个业务订单只能绑定一张工厂备货单");
+    return false;
+  }
+  return true;
+}
+
+async function submitPurchaseConfirmation() {
+  confirmInlineErrors.supplier = false;
+  confirmInlineErrors.amount = false;
+  confirmInlineErrors.firstLegFee = false;
+  confirmItemAmountErrors.value = {};
+  syncSupplierFromSelectedPreorder();
+  const supplierMissing = !String(detail.value?.supplier_name || "").trim();
+  confirmInlineErrors.supplier = supplierMissing;
+
+  const emptyItems = [];
+  const nextItemAmountErrors = {};
+  (detail.value?.order_items || []).forEach((item, index) => {
+    if (item.order_amount == null || Number(item.order_amount) <= 0) {
+      nextItemAmountErrors[getOrderItemAmountErrorKey(item, index)] = true;
+      emptyItems.push(index + 1);
+    }
+  });
+  confirmItemAmountErrors.value = nextItemAmountErrors;
+  if (supplierMissing || emptyItems.length) {
+    const missingMessages = [];
+    if (supplierMissing) {
+      missingMessages.push("供应商/工厂");
+    }
+    if (emptyItems.length) {
+      missingMessages.push(`第 ${emptyItems.join("、")} 项商品总金额`);
+    }
+    ElMessage.warning(`请完善红框标记的${missingMessages.join("和")}`);
+    await nextTick();
+    const firstInvalidField = document.querySelector(
+      ".item-amount-error .el-input__inner, .detail-inline-field-invalid input"
+    );
+    firstInvalidField?.focus();
+    return;
+  }
+
+  if (!validatePurchaseConfirmationItems()) {
+    return;
+  }
+
+  recalcOrderTotalFromItems();
+  const selectionSnapshot = buildPurchaseSelectionSnapshot();
+  const requestToken = detailRequestToken;
+
+  purchaseConfirmation.saving = true;
+  try {
+    await updateOrder(currentDetailId.value, {
+      supplier_name: detail.value.supplier_name,
+      order_amount: Number(detail.value.order_amount),
+      first_leg_fee_amount: Number(detail.value.first_leg_fee_amount),
+      items: (detail.value.order_items || []).map((item) => ({
+        product_name: item.product_name,
+        product_code: item.product_code,
+        goods_name: item.goods_name || item.product_name,
+        quantity: item.quantity,
+        color: item.color,
+        order_amount: item.order_amount ?? null,
+        remark: item.remark || null
+      })),
+      updated_by: user?.id || 1,
+      updated_by_name: buildOperatorName()
+    });
+    await refreshDetailState(currentDetailId.value, requestToken);
+    await loadPurchaseConfirmation(currentDetailId.value, requestToken, selectionSnapshot);
+    if (!validatePurchaseConfirmationItems()) {
+      ElMessage.warning("备货数量可能已发生变化，请重新检查后再确认");
+      return;
+    }
+
+    const allocations = purchaseConfirmation.items
+      .filter((item) => item.source === "PREORDER")
+      .flatMap((item) => (item.options || [])
+        .filter((option) => Number(option.allocation_quantity || 0) > 0)
+        .map((option) => ({
+          order_item_id: item.order_item_id,
+          preorder_item_id: option.preorder_item_id,
+          quantity: Number(option.allocation_quantity),
+          available_qty: purchaseConfirmedAvailableQty(option),
+          quantity_change_reason: String(item.quantity_change_reason || "").trim() || null
+        })));
+    await applyOrderAction(currentDetailId.value, "CONFIRM_PURCHASE", {
+      operator_id: user?.id || 1,
+      operator_name: buildOperatorName(),
+      remark: null,
+      factory_preorder_allocations: allocations,
+      quantity_adjustments: purchaseConfirmation.items.map((item) => ({
+        order_item_id: item.order_item_id,
+        quantity: Number(item.allocation_quantity),
+        quantity_change_reason: String(item.quantity_change_reason || "").trim() || null
+      }))
+    });
+    ElMessage.success("采购确认成功");
+    await refreshDetailState(currentDetailId.value);
+    purchaseConfirmation.items = [];
+    await fetchOrders();
+  } finally {
+    purchaseConfirmation.saving = false;
+  }
 }
 
 async function submitAction(action) {
@@ -3239,51 +4366,22 @@ async function submitAction(action) {
   }
 
   if (action.code === "CONFIRM_PURCHASE") {
-    confirmInlineErrors.supplier = false;
-    confirmInlineErrors.amount = false;
-    confirmInlineErrors.firstLegFee = false;
-    confirmItemAmountErrors.value = {};
-    if (!String(detail.value?.supplier_name || "").trim()) {
-      confirmInlineErrors.supplier = true;
-      ElMessage.warning("采购确认前请先填写供应商/工厂");
-      return;
-    }
+    await submitPurchaseConfirmation();
+    return;
+  }
 
-    // 校验每个商品的金额
-    const items = detail.value?.order_items || [];
-    const emptyItems = [];
-    items.forEach((item, idx) => {
-      if (item.order_amount == null || Number(item.order_amount) <= 0) {
-        confirmItemAmountErrors.value[item.id || idx] = true;
-        emptyItems.push(idx + 1);
-      }
-    });
-    if (emptyItems.length > 0) {
-      ElMessage.warning(`请填写商品明细中第 ${emptyItems.join("、")} 项的产品总金额`);
-      return;
-    }
-
-    // 总额自动汇总
-    recalcOrderTotalFromItems();
-
-    const updatePayload = {
-      supplier_name: detail.value.supplier_name,
-      order_amount: Number(detail.value.order_amount),
-      first_leg_fee_amount: Number(detail.value.first_leg_fee_amount),
-      items: (detail.value.order_items || []).map((item) => ({
-        product_name: item.product_name,
-        product_code: item.product_code,
-        goods_name: item.goods_name || item.product_name,
-        quantity: item.quantity,
-        color: item.color,
-        order_amount: item.order_amount ?? null,
-        remark: item.remark || null
-      })),
-      updated_by: user?.id || 1,
-      updated_by_name: buildOperatorName()
-    };
-    await updateOrder(currentDetailId.value, updatePayload);
-    await refreshDetailState(currentDetailId.value);
+  if (action.code === "CONFIRM_OVERSEAS_WAREHOUSE_RECEIPT") {
+    warehouseReceiptDialog.items = (detail.value?.order_items || []).map((item) => ({
+      order_item_id: item.id,
+      product_code: item.product_code,
+      color: item.color,
+      ordered_qty: Number(item.quantity || 0),
+      received_qty: item.overseas_warehouse_received_qty == null
+        ? Number(item.quantity || 0)
+        : Number(item.overseas_warehouse_received_qty)
+    }));
+    warehouseReceiptDialog.visible = true;
+    return;
   }
 
   if (
@@ -3323,6 +4421,31 @@ async function submitAction(action) {
     await fetchOrders();
   } finally {
     actionSubmitting.value = false;
+  }
+}
+
+async function submitWarehouseReceiptConfirmation() {
+  if (!currentDetailId.value || !warehouseReceiptDialog.items.length) return;
+  if (warehouseReceiptDialog.items.some((item) => !Number.isInteger(Number(item.received_qty)) || Number(item.received_qty) < 0)) {
+    ElMessage.warning("请填写每个商品的有效入仓数量");
+    return;
+  }
+  warehouseReceiptDialog.saving = true;
+  try {
+    await applyOrderAction(currentDetailId.value, "CONFIRM_OVERSEAS_WAREHOUSE_RECEIPT", {
+      operator_id: user?.id || 1,
+      operator_name: buildOperatorName(),
+      warehouse_receipts: warehouseReceiptDialog.items.map((item) => ({
+        order_item_id: item.order_item_id,
+        received_qty: Number(item.received_qty)
+      }))
+    });
+    ElMessage.success("海外仓入仓数量已确认");
+    warehouseReceiptDialog.visible = false;
+    await refreshDetailState(currentDetailId.value);
+    await fetchOrders();
+  } finally {
+    warehouseReceiptDialog.saving = false;
   }
 }
 
@@ -3633,7 +4756,7 @@ async function validateForm() {
 }
 
 async function confirmDuplicateIfNeeded() {
-  const duplicateSections = [];
+  const duplicateGroups = [];
   let duplicateTotal = 0;
   const duplicateTargets = isEdit.value && !isMultiItemEdit.value
     ? [{ product_code: form.product_code, color: buildColorValue() }]
@@ -3651,23 +4774,58 @@ async function confirmDuplicateIfNeeded() {
     }
 
     duplicateTotal += response.total;
-    const duplicateText = response.items
-      .map((item) => `${item.order_no} / ${item.product_code} / ${formatStatus(item.current_status)}`)
-      .join("\n");
-    duplicateSections.push(`${target.product_code} / ${target.color}\n${duplicateText}`);
+    duplicateGroups.push({
+      productCode: target.product_code,
+      color: target.color || "未填写颜色",
+      items: response.items
+    });
   }
 
-  if (!duplicateSections.length) {
+  if (!duplicateGroups.length) {
     return;
   }
 
+  const duplicateContent = h("div", { class: "duplicate-order-warning" }, [
+    h("div", { class: "duplicate-order-warning__summary" }, [
+      h("strong", `${duplicateTotal} 条疑似重复订单`),
+      h("span", `匹配条件：SKU、颜色、国家一致（${form.country || "未填写国家"}）`)
+    ]),
+    h("div", { class: "duplicate-order-warning__groups" }, duplicateGroups.map((group) =>
+      h("section", { class: "duplicate-order-warning__group" }, [
+        h("div", { class: "duplicate-order-warning__group-head" }, [
+          h("div", [
+            h("span", "SKU"),
+            h("strong", group.productCode)
+          ]),
+          h("span", { class: "duplicate-order-warning__color" }, group.color)
+        ]),
+        h("div", { class: "duplicate-order-warning__rows" }, group.items.map((item) =>
+          h("div", { class: "duplicate-order-warning__row" }, [
+            h("div", { class: "duplicate-order-warning__identity" }, [
+              h("span", { class: "duplicate-order-warning__order" }, item.order_no),
+              h("div", { class: "duplicate-order-warning__meta" }, [
+                h("span", item.submit_user_name || "未知用户"),
+                h("span", formatDateTime(item.created_at)),
+                h("strong", `${Number(item.quantity || 0)} 件`)
+              ])
+            ]),
+            h("span", { class: "duplicate-order-warning__status" }, formatStatus(item.current_status))
+          ])
+        ))
+      ])
+    )),
+    h("p", { class: "duplicate-order-warning__tip" }, "请先核对订单。确认不是重复下单时，再选择仍要提交。")
+  ]);
+
   await ElMessageBox.confirm(
-    `检测到 ${duplicateTotal} 条可能重复的订单记录，它们的 SKU、颜色和国家一致。\n\n${duplicateSections.join("\n\n")}\n\n是否仍要继续提交？`,
-    "重复订单提醒",
+    duplicateContent,
+    "发现可能重复的订单",
     {
-      confirmButtonText: "继续提交",
-      cancelButtonText: "返回检查",
-      type: "warning"
+      confirmButtonText: "仍要提交",
+      cancelButtonText: "返回修改",
+      confirmButtonClass: "duplicate-order-box__confirm",
+      customClass: "duplicate-order-box",
+      closeOnClickModal: false
     }
   );
 }
@@ -3696,6 +4854,7 @@ function buildOrderPayload() {
 
 function buildBatchOrderPayload() {
   return {
+    factory_preorder_request_id: requestedPreorder.value?.id || null,
     order_date: form.order_date,
     country: form.country,
     erp_warehouse_region: form.erp_warehouse_region,
@@ -3976,11 +5135,528 @@ watch(
 onMounted(async () => {
   applyFiltersFromRouteQuery();
   await Promise.all([fetchOrderFormOptions(), fetchOrders()]);
+  await openFactoryPreorderRequestFromRoute();
   await openOrderDetailFromRouteQuery();
 });
 </script>
 
 <style scoped>
+.factory-allocation-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  color: #34536f;
+  font-size: 12px;
+}
+
+.factory-parent-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  color: #42556d;
+  font-size: 12px;
+}
+
+.factory-child-panel {
+  margin-top: 18px;
+}
+
+.factory-parent-summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: #52647a;
+}
+
+.factory-parent-metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  margin: 12px 0 18px;
+  border: 1px solid #e2e9f1;
+  border-radius: 6px;
+}
+
+.factory-parent-metrics > div {
+  padding: 12px 14px;
+  border-right: 1px solid #e2e9f1;
+}
+
+.factory-parent-metrics > div:last-child {
+  border-right: 0;
+}
+
+.factory-parent-metrics span,
+.factory-parent-metrics strong {
+  display: block;
+}
+
+.factory-parent-metrics span {
+  color: #748196;
+  font-size: 12px;
+}
+
+.factory-parent-metrics strong {
+  margin-top: 5px;
+  color: #1c2c42;
+}
+
+@media (max-width: 760px) {
+  .factory-parent-summary {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .factory-parent-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .factory-parent-metrics > div:nth-child(2) {
+    border-right: 0;
+  }
+}
+
+.purchase-source-loading {
+  padding: 14px 4px;
+}
+
+.purchase-source-sub {
+  margin-top: 5px;
+  color: #718096;
+  font-size: 12px;
+}
+
+.purchase-confirm-panel {
+  margin-top: 18px;
+  border-color: #cfe1f7;
+  background: #f8fbff;
+}
+
+.purchase-confirm-panel__head {
+  align-items: flex-start;
+}
+
+.purchase-confirm-panel__head p {
+  margin: 6px 0 0;
+  color: #6b7f93;
+  font-size: 13px;
+}
+
+.purchase-confirm-list {
+  display: grid;
+  gap: 12px;
+}
+
+.purchase-confirm-item {
+  padding: 16px;
+  border: 1px solid #dce8f5;
+  border-radius: 14px;
+  background: #fff;
+}
+
+.purchase-confirm-item__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.purchase-confirm-item__top > div:first-child {
+  display: grid;
+  gap: 4px;
+}
+
+.purchase-confirm-item__top strong {
+  color: #243545;
+  font-size: 15px;
+}
+
+.purchase-confirm-item__top span,
+.purchase-match-detected,
+.purchase-match-empty {
+  color: #718096;
+  font-size: 12px;
+}
+
+.purchase-match-detected,
+.purchase-match-empty {
+  margin-top: 12px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  background: #f4f7fa;
+}
+
+.purchase-match-empty {
+  color: #7b8794;
+}
+
+.purchase-preorder-editor {
+  display: grid;
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.purchase-preorder-candidates {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 10px;
+  padding: 10px;
+}
+
+.purchase-supplier-groups {
+  display: grid;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.purchase-supplier-group {
+  overflow: hidden;
+  border: 1px solid #dce5ee;
+  border-radius: 12px;
+  background: #fff;
+}
+
+.purchase-supplier-group.is-selected {
+  border-color: #78b6ed;
+  box-shadow: 0 0 0 2px rgb(64 158 255 / 8%);
+}
+
+.purchase-supplier-group.is-disabled {
+  opacity: 0.58;
+  background: #f7f8fa;
+}
+
+.purchase-supplier-group__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 10px 12px;
+  border-bottom: 1px solid #e7edf3;
+  background: #f8fafc;
+  cursor: pointer;
+}
+
+.purchase-supplier-group__head:focus-visible {
+  outline: 2px solid #409eff;
+  outline-offset: -2px;
+}
+
+.purchase-supplier-group.is-disabled .purchase-supplier-group__head {
+  cursor: not-allowed;
+}
+
+.purchase-supplier-group.is-selected .purchase-supplier-group__head {
+  background: #eef7ff;
+}
+
+.purchase-supplier-group__head > div {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.purchase-supplier-group__head > div > div {
+  display: grid;
+  gap: 2px;
+}
+
+.purchase-supplier-group__head strong {
+  color: #2b4053;
+  font-size: 13px;
+}
+
+.purchase-supplier-group__head span {
+  color: #7a8b9b;
+  font-size: 11px;
+}
+
+.purchase-supplier-radio {
+  width: 18px;
+  height: 18px;
+  border: 1px solid #bcc9d6;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: inset 0 0 0 4px #fff;
+}
+
+.purchase-supplier-group.is-selected .purchase-supplier-radio {
+  border-color: #409eff;
+  background: #409eff;
+}
+
+.purchase-preorder-candidate {
+  overflow: hidden;
+  border: 1px solid #d8e5f2;
+  border-radius: 11px;
+  background: #ffffff;
+  cursor: pointer;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.purchase-preorder-candidate:focus-visible {
+  outline: 2px solid #409eff;
+  outline-offset: 2px;
+}
+
+.purchase-preorder-candidate.is-selected {
+  border-color: #6ab0f4;
+  box-shadow: 0 0 0 3px rgb(64 158 255 / 10%);
+}
+
+.purchase-preorder-candidate.is-unavailable {
+  border-color: #e1e6eb;
+  background: #fafbfc;
+}
+
+.purchase-preorder-candidate.is-disabled {
+  cursor: not-allowed;
+  opacity: 0.58;
+}
+
+.purchase-preorder-candidate__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 12px;
+  border-bottom: 1px solid #e7edf3;
+}
+
+.purchase-preorder-candidate__head > div {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.purchase-preorder-candidate__head > .purchase-preorder-candidate__identity {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.purchase-preorder-candidate__identity > div {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.purchase-preorder-radio {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+  border: 1px solid #bcc9d6;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: inset 0 0 0 4px #fff;
+}
+
+.purchase-preorder-candidate.is-selected .purchase-preorder-radio {
+  border-color: #409eff;
+  background: #409eff;
+}
+
+.purchase-preorder-candidate__head .purchase-preorder-candidate__actions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 7px;
+}
+
+.purchase-preorder-candidate__head strong {
+  overflow: hidden;
+  color: #2b4053;
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.purchase-preorder-candidate__head span {
+  color: #7a8b9b;
+  font-size: 12px;
+}
+
+.purchase-preorder-candidate__metrics {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(54px, 1fr));
+}
+
+.purchase-preorder-candidate__metrics > div {
+  display: grid;
+  gap: 3px;
+  padding: 9px 10px;
+  border-right: 1px solid #edf1f5;
+}
+
+.purchase-preorder-candidate__metrics > div:last-child {
+  border-right: 0;
+}
+
+.purchase-preorder-candidate__metrics span {
+  color: #8794a1;
+  font-size: 10px;
+}
+
+.purchase-preorder-candidate__metrics strong {
+  color: #34495c;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.purchase-preorder-candidate__metrics .is-available {
+  background: #eef7ff;
+}
+
+.purchase-preorder-candidate__metrics .is-allocation {
+  background: #eef8f4;
+}
+
+.purchase-preorder-candidate__metrics .is-available strong {
+  color: #1976d2;
+}
+
+.purchase-preorder-candidate__metrics .is-editable {
+  padding: 7px 8px;
+}
+
+.purchase-preorder-candidate__metrics .is-editable :deep(.el-input-number) {
+  width: 100%;
+}
+
+.purchase-preorder-candidate__metrics .is-editable :deep(.el-input__wrapper) {
+  min-height: 28px;
+  padding: 0 6px;
+  border-radius: 7px;
+  background: #ffffff;
+}
+
+.purchase-preorder-candidate__metrics .is-editable :deep(.el-input__inner) {
+  color: #1976d2;
+  font-size: 13px;
+  font-weight: 700;
+  text-align: center;
+}
+
+.purchase-preorder-candidate.is-unavailable .purchase-preorder-candidate__metrics .is-available {
+  background: #f1f3f5;
+}
+
+.purchase-preorder-candidate.is-unavailable .purchase-preorder-candidate__metrics .is-available strong {
+  color: #8a96a2;
+}
+
+.purchase-preorder-summary {
+  display: grid;
+  grid-template-columns: minmax(150px, 1.6fr) minmax(100px, 1fr) repeat(5, minmax(72px, 0.7fr));
+  overflow: hidden;
+  border: 1px solid #dce8f5;
+  border-radius: 11px;
+  background: #f8fbff;
+}
+
+.purchase-preorder-summary > div {
+  display: grid;
+  gap: 4px;
+  padding: 11px 12px;
+  border-right: 1px solid #e2ebf4;
+}
+
+.purchase-preorder-summary > div:last-child {
+  border-right: 0;
+}
+
+.purchase-preorder-summary span {
+  color: #7a8da0;
+  font-size: 11px;
+}
+
+.purchase-preorder-summary strong {
+  overflow: hidden;
+  color: #2b3f52;
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.purchase-preorder-summary__available {
+  background: #eaf4ff;
+}
+
+.purchase-preorder-summary__available strong {
+  color: #1976d2;
+  font-size: 16px;
+}
+
+.purchase-confirm-fields {
+  display: grid;
+  grid-template-columns: minmax(180px, 0.7fr) minmax(280px, 1.3fr);
+  gap: 12px;
+}
+
+.purchase-confirm-fields--reason {
+  grid-template-columns: 1fr;
+}
+
+.purchase-confirm-quantity-editor {
+  display: grid;
+  gap: 4px;
+  width: 100%;
+}
+
+.purchase-confirm-quantity-editor :deep(.el-input-number) {
+  width: 100%;
+}
+
+.purchase-confirm-quantity-editor :deep(.el-input__wrapper) {
+  min-height: 34px;
+  border-radius: 8px;
+}
+
+.purchase-confirm-quantity-editor :deep(.el-input__inner) {
+  font-weight: 700;
+  text-align: center;
+}
+
+.purchase-confirm-quantity-editor small {
+  color: #8a96a2;
+  font-size: 10px;
+  line-height: 1.3;
+}
+
+.purchase-confirm-fields label {
+  display: grid;
+  align-content: start;
+  gap: 7px;
+  color: #42566a;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.purchase-confirm-fields small {
+  color: #b26a00;
+  font-weight: 400;
+}
+
+.purchase-confirm-fields__muted {
+  min-height: 32px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #f4f7fa;
+  color: #8795a3;
+  font-weight: 400;
+}
+
+.purchase-confirm-panel__footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid #dce8f5;
+  color: #64788c;
+  font-size: 12px;
+}
 .page-stack {
   display: grid;
   gap: 18px;
@@ -4270,6 +5946,15 @@ onMounted(async () => {
   margin-top: 6px;
 }
 
+.preorder-quantity-hint {
+  display: block;
+  width: 100%;
+  margin-top: 5px;
+  color: #8b6738;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
 .screenshot-block {
   display: flex;
   align-items: center;
@@ -4480,6 +6165,29 @@ onMounted(async () => {
   justify-content: center;
 }
 
+.order-no-cell {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.factory-preorder-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  flex: 0 0 20px;
+  border-radius: 6px;
+  background: #eef2ff;
+  color: #5965d8;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: help;
+}
+
 .order-list-product-thumb {
   width: 40px;
   height: 40px;
@@ -4519,6 +6227,147 @@ onMounted(async () => {
 .order-item-product-copy strong {
   color: #2a3947;
   line-height: 1.45;
+}
+
+.order-items-table {
+  border: 1px solid #e8edf3;
+  border-radius: 14px;
+  overflow: hidden;
+}
+
+.order-items-table :deep(.el-table__header th.el-table__cell) {
+  height: 46px;
+  background: #f6f8fb;
+  color: #667483;
+  font-weight: 650;
+}
+
+.order-items-table :deep(.el-table__body td.el-table__cell) {
+  padding-top: 13px;
+  padding-bottom: 13px;
+}
+
+.order-items-table :deep(.order-item-sku-cell .cell) {
+  white-space: nowrap;
+}
+
+.required-amount-heading {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+}
+
+.required-amount-heading em {
+  color: #e24b4a;
+  font-size: 14px;
+  font-style: normal;
+  font-weight: 700;
+}
+
+.money-readout {
+  display: inline-flex;
+  align-items: baseline;
+  justify-content: flex-end;
+  gap: 5px;
+  min-width: 96px;
+  color: #24384a;
+  font-variant-numeric: tabular-nums;
+}
+
+.money-readout span {
+  color: #8996a3;
+  font-size: 12px;
+}
+
+.money-readout strong {
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.money-readout--total strong {
+  color: #1f5f9f;
+}
+
+.money-empty {
+  color: #a3adb7;
+  font-size: 12px;
+}
+
+.item-amount-editor {
+  display: grid;
+  justify-items: end;
+  gap: 6px;
+  width: 100%;
+}
+
+.item-amount-field {
+  position: relative;
+  width: 170px;
+}
+
+.item-amount-currency {
+  position: absolute;
+  top: 50%;
+  left: 11px;
+  z-index: 2;
+  color: #7d8995;
+  font-size: 13px;
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+
+.item-amount-field :deep(.el-input-number) {
+  width: 100%;
+}
+
+.item-amount-field :deep(.el-input__wrapper) {
+  min-height: 36px;
+  border-radius: 9px;
+  background: #ffffff;
+  box-shadow: 0 0 0 1px #d8e0e8 inset;
+  transition: box-shadow 0.16s ease, background-color 0.16s ease;
+}
+
+.item-amount-field :deep(.el-input__inner) {
+  padding-left: 18px;
+  color: #26394a;
+  font-variant-numeric: tabular-nums;
+  font-weight: 650;
+  text-align: right;
+}
+
+.item-amount-field :deep(.el-input__wrapper.is-focus) {
+  box-shadow: 0 0 0 1px #409eff inset, 0 0 0 3px rgb(64 158 255 / 10%);
+}
+
+.item-amount-error-text {
+  color: #e24b4a;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.detail-inline-error-text {
+  color: #e24b4a;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.3;
+  text-align: right;
+}
+
+.detail-item-remark {
+  display: -webkit-box;
+  overflow: hidden;
+  color: #526170;
+  line-height: 1.55;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.detail-item-remark--empty {
+  color: #a3adb7;
+  font-size: 12px;
 }
 
 .order-item-product-preview {
@@ -4697,6 +6546,12 @@ onMounted(async () => {
   --el-tag-text-color: #6e42c1;
 }
 
+.status-tag--waiting-factory-shipment {
+  --el-tag-bg-color: #edf6ff;
+  --el-tag-border-color: #b9dcff;
+  --el-tag-text-color: #1769aa;
+}
+
 .status-tag--ready {
   --el-tag-bg-color: #e9fbf3;
   --el-tag-border-color: #b8efd1;
@@ -4854,9 +6709,34 @@ onMounted(async () => {
   word-break: break-word;
 }
 
+.detail-derived-field {
+  display: grid;
+  justify-items: end;
+  gap: 2px;
+}
+
+.detail-derived-field small {
+  color: #8a98a6;
+  font-size: 11px;
+  font-weight: 400;
+}
+
 .detail-inline-field {
   width: 280px;
   justify-self: end;
+}
+
+.detail-inline-control {
+  display: grid;
+  justify-items: end;
+  gap: 5px;
+}
+
+.preorder-supplier-hint {
+  color: #4f79a6;
+  font-size: 11px;
+  line-height: 1.35;
+  text-align: right;
 }
 
 :deep(.detail-inline-field.el-select),
@@ -4885,12 +6765,22 @@ onMounted(async () => {
   text-align: right;
 }
 
+:deep(.detail-inline-control .el-select__wrapper.is-disabled) {
+  background: #f2f7fc;
+  box-shadow: 0 0 0 1px #c9dced inset;
+}
+
+:deep(.detail-inline-control .el-select__wrapper.is-disabled .el-select__selected-item) {
+  color: #315f8a;
+  font-weight: 650;
+}
+
 :deep(.detail-inline-field-invalid .el-select__wrapper),
 :deep(.detail-inline-field-invalid .el-input__wrapper),
 :deep(.item-amount-error .el-input__wrapper) {
   background: #fff7f7;
   border-color: #E24B4A;
-  box-shadow: 0 0 0 1px #e85b5b inset;
+  box-shadow: 0 0 0 1px #e24b4a inset, 0 0 0 3px rgb(226 75 74 / 10%);
 }
 
 .section-head {
@@ -4988,8 +6878,213 @@ onMounted(async () => {
   border: 1px solid #efe3d3;
 }
 
-:deep(.order-dialog .el-dialog__body) {
+:global(.order-dialog) {
+  display: flex;
+  flex-direction: column;
+  max-height: 96vh;
+  margin-bottom: 2vh;
+  overflow: hidden;
+}
+
+:global(.order-dialog .el-dialog__body) {
+  flex: 1 1 auto;
+  min-height: 0;
   padding-top: 12px;
+  overflow-y: auto;
+}
+
+:global(.order-dialog .el-dialog__header),
+:global(.order-dialog .el-dialog__footer) {
+  flex: 0 0 auto;
+}
+
+:global(.duplicate-order-box) {
+  width: min(680px, calc(100vw - 32px));
+  max-width: min(680px, calc(100vw - 32px));
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid #eadfce;
+  border-radius: 16px;
+}
+
+:global(.duplicate-order-box .el-message-box__header) {
+  padding: 22px 24px 12px;
+}
+
+:global(.duplicate-order-box .el-message-box__title) {
+  color: #263746;
+  font-size: 18px;
+  font-weight: 700;
+}
+
+:global(.duplicate-order-box .el-message-box__content) {
+  padding: 0 24px;
+}
+
+:global(.duplicate-order-box .el-message-box__message) {
+  width: 100%;
+}
+
+:global(.duplicate-order-box .el-message-box__btns) {
+  padding: 18px 24px 22px;
+  border-top: 1px solid #edf0f3;
+}
+
+:global(.duplicate-order-box .duplicate-order-box__confirm) {
+  border-color: #d9544d;
+  background: #d9544d;
+}
+
+:global(.duplicate-order-box .duplicate-order-box__confirm:hover),
+:global(.duplicate-order-box .duplicate-order-box__confirm:focus) {
+  border-color: #c94741;
+  background: #c94741;
+}
+
+:global(.duplicate-order-warning__summary) {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 16px;
+  border: 1px solid #f0d9ad;
+  border-radius: 12px;
+  background: #fff8eb;
+}
+
+:global(.duplicate-order-warning__summary strong) {
+  flex: 0 0 auto;
+  color: #b66a12;
+  font-size: 15px;
+}
+
+:global(.duplicate-order-warning__summary span) {
+  color: #6f6558;
+  font-size: 13px;
+  line-height: 1.5;
+  text-align: right;
+}
+
+:global(.duplicate-order-warning__groups) {
+  max-height: 320px;
+  margin-top: 14px;
+  overflow-y: auto;
+  border: 1px solid #e5eaf0;
+  border-radius: 12px;
+}
+
+:global(.duplicate-order-warning__group + .duplicate-order-warning__group) {
+  border-top: 1px solid #e5eaf0;
+}
+
+:global(.duplicate-order-warning__group-head) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 14px;
+  background: #f6f8fa;
+}
+
+:global(.duplicate-order-warning__group-head div) {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
+
+:global(.duplicate-order-warning__group-head div > span) {
+  color: #8793a0;
+  font-size: 11px;
+}
+
+:global(.duplicate-order-warning__group-head strong) {
+  overflow: hidden;
+  color: #2b3d4d;
+  font-size: 14px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+:global(.duplicate-order-warning__color) {
+  flex: 0 0 auto;
+  color: #687786;
+  font-size: 13px;
+}
+
+:global(.duplicate-order-warning__row) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  min-height: 58px;
+  padding: 9px 14px;
+  color: #566574;
+  font-size: 13px;
+}
+
+:global(.duplicate-order-warning__row + .duplicate-order-warning__row) {
+  border-top: 1px solid #edf0f3;
+}
+
+:global(.duplicate-order-warning__order) {
+  color: #2c4052;
+  font-weight: 600;
+}
+
+:global(.duplicate-order-warning__identity) {
+  min-width: 0;
+}
+
+:global(.duplicate-order-warning__meta) {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin-top: 5px;
+  color: #7b8793;
+  font-size: 12px;
+}
+
+:global(.duplicate-order-warning__meta strong) {
+  color: #526c80;
+  font-weight: 600;
+}
+
+:global(.duplicate-order-warning__status) {
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: #edf5ff;
+  color: #3f7fbd;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+:global(.duplicate-order-warning__tip) {
+  margin: 12px 2px 0;
+  color: #8a6a36;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+@media (max-width: 640px) {
+  :global(.duplicate-order-box .el-message-box__header),
+  :global(.duplicate-order-box .el-message-box__content),
+  :global(.duplicate-order-box .el-message-box__btns) {
+    padding-right: 16px;
+    padding-left: 16px;
+  }
+
+  :global(.duplicate-order-warning__summary) {
+    flex-direction: column;
+  }
+
+  :global(.duplicate-order-warning__summary span) {
+    text-align: left;
+  }
+
+  :global(.duplicate-order-warning__row) {
+    align-items: start;
+  }
 }
 
 @media (max-width: 960px) {
@@ -5035,6 +7130,32 @@ onMounted(async () => {
 
   .detail-grid {
     grid-template-columns: 1fr;
+  }
+
+  .purchase-confirm-item__top,
+  .purchase-confirm-panel__footer {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .purchase-preorder-summary {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .purchase-preorder-candidates {
+    grid-template-columns: 1fr;
+  }
+
+  .purchase-preorder-summary > div:nth-child(2n) {
+    border-right: 0;
+  }
+
+  .purchase-confirm-fields {
+    grid-template-columns: 1fr;
+  }
+
+  .purchase-confirm-panel__footer .el-button {
+    width: 100%;
   }
 
   .dialog-section {

@@ -5,6 +5,16 @@ from app.models.erp_stock_sync_job import ErpStockSyncJob
 from app.models.erp_stock_sync_mapping import ErpStockSyncMapping
 from app.models.erp_sync_record import ErpSyncRecord
 from app.models.file_attachment import FileAttachment
+from app.models.factory_preorder import (
+    FactoryPreorder,
+    FactoryPreorderAllocation,
+    FactoryPreorderItem,
+    FactoryPreorderPayment,
+    FactoryPreorderProduction,
+    FactoryPreorderStop,
+    FactoryPreorderShipment,
+    FactoryPreorderShipmentItem,
+)
 from app.models.inventory_claim import InventoryClaim
 from app.models.inventory_stock import InventoryStock
 from app.models.inventory_transaction import InventoryTransaction
@@ -32,6 +42,14 @@ __all__ = [
     "ErpStockSyncMapping",
     "ErpSyncRecord",
     "FileAttachment",
+    "FactoryPreorder",
+    "FactoryPreorderAllocation",
+    "FactoryPreorderItem",
+    "FactoryPreorderPayment",
+    "FactoryPreorderProduction",
+    "FactoryPreorderStop",
+    "FactoryPreorderShipment",
+    "FactoryPreorderShipmentItem",
     "InventoryClaim",
     "InventoryStock",
     "InventoryTransaction",

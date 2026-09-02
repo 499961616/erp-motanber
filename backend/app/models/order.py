@@ -23,6 +23,13 @@ class Order(Base):
     erp_warehouse_region: Mapped[str] = mapped_column(String(100), nullable=False)
     erp_warehouse_address: Mapped[str | None] = mapped_column(String(120), nullable=True)
     supplier_name: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    requested_factory_preorder_id: Mapped[int | None] = mapped_column(
+        ForeignKey("biz_factory_preorder.id"), nullable=True
+    )
+    factory_preorder_id: Mapped[int | None] = mapped_column(
+        ForeignKey("biz_factory_preorder.id"), nullable=True
+    )
+    purchase_source: Mapped[str | None] = mapped_column(String(30), nullable=True)
     order_amount: Mapped[float | None] = mapped_column(DECIMAL(12, 2), nullable=True)
     first_leg_fee_amount: Mapped[float | None] = mapped_column(DECIMAL(12, 2), nullable=True)
     purchase_confirm_status: Mapped[int] = mapped_column(nullable=False, default=0)

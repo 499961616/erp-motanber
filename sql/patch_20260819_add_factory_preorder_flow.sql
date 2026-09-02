@@ -1,0 +1,142 @@
+CREATE TABLE IF NOT EXISTS biz_factory_preorder (
+  id BIGINT PRIMARY KEY AUTO_INCREMENT,
+  preorder_no VARCHAR(50) NOT NULL,
+  supplier_name VARCHAR(100) NOT NULL,
+  preorder_date DATE NOT NULL,
+  expected_completion_date DATE DEFAULT NULL,
+  currency VARCHAR(10) NOT NULL DEFAULT 'CNY',
+  total_amount DECIMAL(14,2) DEFAULT NULL,
+  status VARCHAR(30) NOT NULL DEFAULT 'ACTIVE',
+  remark VARCHAR(500) DEFAULT NULL,
+  created_by BIGINT DEFAULT NULL,
+  created_by_name VARCHAR(50) DEFAULT NULL,
+  updated_by BIGINT DEFAULT NULL,
+  updated_by_name VARCHAR(50) DEFAULT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  UNIQUE KEY uk_factory_preorder_no (preorder_no),
+  KEY idx_factory_preorder_supplier (supplier_name),
+  KEY idx_factory_preorder_status (status),
+  KEY idx_factory_preorder_date (preorder_date)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS biz_factory_preorder_item (
+  id BIGINT PRIMARY KEY AUTO_INCREMENT,
+  preorder_id BIGINT NOT NULL,
+  product_name VARCHAR(100) NOT NULL,
+  product_code VARCHAR(100) NOT NULL,
+  goods_name VARCHAR(200) DEFAULT NULL,
+  color VARCHAR(50) NOT NULL,
+  planned_qty INT NOT NULL,
+  produced_qty INT NOT NULL DEFAULT 0,
+  released_qty INT NOT NULL DEFAULT 0,
+  reserved_qty INT NOT NULL DEFAULT 0,
+  shipped_qty INT NOT NULL DEFAULT 0,
+  unit_price DECIMAL(12,4) DEFAULT NULL,
+  remark VARCHAR(500) DEFAULT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  UNIQUE KEY uk_factory_preorder_item_sku (preorder_id, product_code, color),
+  KEY idx_factory_preorder_item_sku (product_code, color),
+  CONSTRAINT fk_factory_preorder_item_header FOREIGN KEY (preorder_id) REFERENCES biz_factory_preorder (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS biz_factory_preorder_production (
+  id BIGINT PRIMARY KEY AUTO_INCREMENT,
+  preorder_id BIGINT NOT NULL,
+  preorder_item_id BIGINT NOT NULL,
+  quantity INT NOT NULL,
+  completed_at DATETIME NOT NULL,
+  remark VARCHAR(500) DEFAULT NULL,
+  operator_id BIGINT DEFAULT NULL,
+  operator_name VARCHAR(50) DEFAULT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  KEY idx_factory_production_preorder (preorder_id),
+  KEY idx_factory_production_item (preorder_item_id),
+  CONSTRAINT fk_factory_production_header FOREIGN KEY (preorder_id) REFERENCES biz_factory_preorder (id),
+  CONSTRAINT fk_factory_production_item FOREIGN KEY (preorder_item_id) REFERENCES biz_factory_preorder_item (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS biz_factory_preorder_payment (
+  id BIGINT PRIMARY KEY AUTO_INCREMENT,
+  preorder_id BIGINT NOT NULL,
+  payment_type VARCHAR(30) NOT NULL,
+  amount DECIMAL(14,2) NOT NULL,
+  paid_at DATETIME NOT NULL,
+  payment_method VARCHAR(50) DEFAULT NULL,
+  reference_no VARCHAR(100) DEFAULT NULL,
+  remark VARCHAR(500) DEFAULT NULL,
+  operator_id BIGINT DEFAULT NULL,
+  operator_name VARCHAR(50) DEFAULT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  KEY idx_factory_payment_preorder (preorder_id),
+  KEY idx_factory_payment_time (paid_at),
+  CONSTRAINT fk_factory_payment_header FOREIGN KEY (preorder_id) REFERENCES biz_factory_preorder (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS biz_factory_preorder_allocation (
+  id BIGINT PRIMARY KEY AUTO_INCREMENT,
+  preorder_id BIGINT NOT NULL,
+  preorder_item_id BIGINT NOT NULL,
+  order_id BIGINT NOT NULL,
+  order_item_id BIGINT NOT NULL,
+  allocated_qty INT NOT NULL,
+  shipped_qty INT NOT NULL DEFAULT 0,
+  status VARCHAR(30) NOT NULL DEFAULT 'RESERVED',
+  product_code VARCHAR(100) NOT NULL,
+  color VARCHAR(50) NOT NULL,
+  warehouse_region VARCHAR(100) DEFAULT NULL,
+  warehouse_address VARCHAR(120) DEFAULT NULL,
+  operator_id BIGINT DEFAULT NULL,
+  operator_name VARCHAR(50) DEFAULT NULL,
+  released_at DATETIME DEFAULT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  UNIQUE KEY uk_factory_preorder_allocation_item (order_item_id, preorder_item_id),
+  KEY idx_factory_allocation_preorder (preorder_id),
+  KEY idx_factory_allocation_order (order_id),
+  KEY idx_factory_allocation_status (status),
+  CONSTRAINT fk_factory_allocation_header FOREIGN KEY (preorder_id) REFERENCES biz_factory_preorder (id),
+  CONSTRAINT fk_factory_allocation_preorder_item FOREIGN KEY (preorder_item_id) REFERENCES biz_factory_preorder_item (id),
+  CONSTRAINT fk_factory_allocation_order FOREIGN KEY (order_id) REFERENCES biz_order (id),
+  CONSTRAINT fk_factory_allocation_order_item FOREIGN KEY (order_item_id) REFERENCES biz_order_item (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS biz_factory_preorder_shipment (
+  id BIGINT PRIMARY KEY AUTO_INCREMENT,
+  shipment_no VARCHAR(50) NOT NULL,
+  preorder_id BIGINT NOT NULL,
+  order_id BIGINT DEFAULT NULL,
+  shipment_type VARCHAR(30) NOT NULL,
+  country VARCHAR(50) DEFAULT NULL,
+  warehouse_region VARCHAR(100) NOT NULL,
+  warehouse_address VARCHAR(120) DEFAULT NULL,
+  tracking_no VARCHAR(100) DEFAULT NULL,
+  shipping_company VARCHAR(100) DEFAULT NULL,
+  shipped_at DATETIME NOT NULL,
+  remark VARCHAR(500) DEFAULT NULL,
+  operator_id BIGINT DEFAULT NULL,
+  operator_name VARCHAR(50) DEFAULT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE KEY uk_factory_shipment_no (shipment_no),
+  KEY idx_factory_shipment_preorder (preorder_id),
+  KEY idx_factory_shipment_order (order_id),
+  KEY idx_factory_shipment_time (shipped_at),
+  CONSTRAINT fk_factory_shipment_header FOREIGN KEY (preorder_id) REFERENCES biz_factory_preorder (id),
+  CONSTRAINT fk_factory_shipment_order FOREIGN KEY (order_id) REFERENCES biz_order (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS biz_factory_preorder_shipment_item (
+  id BIGINT PRIMARY KEY AUTO_INCREMENT,
+  shipment_id BIGINT NOT NULL,
+  preorder_item_id BIGINT NOT NULL,
+  allocation_id BIGINT DEFAULT NULL,
+  quantity INT NOT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  KEY idx_factory_shipment_item_batch (shipment_id),
+  KEY idx_factory_shipment_item_preorder (preorder_item_id),
+  KEY idx_factory_shipment_item_allocation (allocation_id),
+  CONSTRAINT fk_factory_shipment_item_batch FOREIGN KEY (shipment_id) REFERENCES biz_factory_preorder_shipment (id),
+  CONSTRAINT fk_factory_shipment_item_preorder FOREIGN KEY (preorder_item_id) REFERENCES biz_factory_preorder_item (id),
+  CONSTRAINT fk_factory_shipment_item_allocation FOREIGN KEY (allocation_id) REFERENCES biz_factory_preorder_allocation (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

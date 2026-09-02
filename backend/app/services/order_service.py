@@ -1,6 +1,7 @@
 ﻿import json
 import random
 from datetime import datetime, timedelta
+from decimal import Decimal, ROUND_HALF_UP
 from io import BytesIO
 
 from openpyxl import Workbook, load_workbook
@@ -32,7 +33,15 @@ from app.schemas.order import (
     OrderUpdateRequest,
 )
 from app.services.baohan_service import lookup_baohan_tracking
+from app.services.amyigo_service import lookup_amyigo_tracking
 from app.services.best800_service import lookup_best800_tracking
+from app.services.factory_preorder_service import (
+    apply_factory_preorder_warehouse_receipts,
+    release_order_factory_preorders,
+    reserve_order_factory_preorders,
+    sync_factory_preorder_from_child_order,
+    validate_factory_preorder_order_request,
+)
 from app.services.logistics_service import query_tracking_status
 from app.services.mulupost_service import lookup_mulupost_tracking
 from app.services.notification_service import create_purchase_confirm_notification, create_status_change_notifications
@@ -40,6 +49,7 @@ from app.services.product_catalog_service import list_product_catalog_items_by_i
 from app.services.user_data_permission_service import apply_order_visibility_filter, filter_product_items_for_user
 from app.services.shipping_company_service import get_shipping_company_by_code_or_name
 from app.services.system_settings_service import (
+    AMYIGO_PROVIDER_CODE,
     BAOHAN_PROVIDER_CODE,
     BEST800_PROVIDER_CODE,
     TRANSIT_WAREHOUSE_CONFIG_TYPE,
@@ -56,6 +66,7 @@ FIELD_LABELS = {
     "product_code": "商品编码",
     "goods_name": "商品名称",
     "quantity": "数量",
+    "order_item.quantity": "订单商品确认数量",
     "color": "颜色",
     "country": "国家",
     "erp_warehouse_region": "ERP仓库地区",
@@ -90,6 +101,7 @@ ERP_MANAGED_FIELDS = {
     "erp_expected_arrival_time",
     "erp_warehouse_arrival_time",
     "erp_storage_no",
+    "first_leg_fee_amount",
 }
 
 TRANSIT_SYNC_AUTO_STATUSES = (
@@ -119,6 +131,12 @@ ORDER_ACTIONS = {
         {"code": "REQUEST_VOID", "label": "申请作废", "to_status": "VOID_REQUESTED"},
         {"code": "VOID_ORDER", "label": "作废订单", "to_status": "VOIDED"},
     ],
+    "WAIT_FACTORY_SHIPMENT": [
+        {"code": "MARK_FACTORY_SHIPPED", "label": "标记工厂已发货", "to_status": "FACTORY_SHIPPED"},
+        {"code": "CANCEL_ORDER", "label": "取消订单", "to_status": "CANCELLED"},
+        {"code": "REQUEST_VOID", "label": "申请作废", "to_status": "VOID_REQUESTED"},
+        {"code": "VOID_ORDER", "label": "作废订单", "to_status": "VOIDED"},
+    ],
     "FACTORY_SHIPPED": [
         {"code": "MARK_DOMESTIC_WAREHOUSE_ARRIVED", "label": "标记已到国内仓", "to_status": "ARRIVED_DOMESTIC_WAREHOUSE"},
         {"code": "REQUEST_VOID", "label": "申请作废", "to_status": "VOID_REQUESTED"},
@@ -135,6 +153,11 @@ ORDER_ACTIONS = {
         {"code": "VOID_ORDER", "label": "作废订单", "to_status": "VOIDED"},
     ],
     "OVERSEAS_ARRIVED": [
+        {"code": "CONFIRM_OVERSEAS_WAREHOUSE_RECEIPT", "label": "确认海外仓入仓数量", "to_status": "OVERSEAS_WAREHOUSE_CONFIRMED"},
+        {"code": "REQUEST_VOID", "label": "申请作废", "to_status": "VOID_REQUESTED"},
+        {"code": "VOID_ORDER", "label": "作废订单", "to_status": "VOIDED"},
+    ],
+    "OVERSEAS_WAREHOUSE_CONFIRMED": [
         {"code": "MARK_DOMESTIC_FINISHED", "label": "标记订单完成", "to_status": "DOMESTIC_FINISHED"},
         {"code": "REQUEST_VOID", "label": "申请作废", "to_status": "VOID_REQUESTED"},
         {"code": "VOID_ORDER", "label": "作废订单", "to_status": "VOIDED"},
@@ -157,12 +180,14 @@ STATUS_RANK = {
     "CREATED": 1,
     "SCHEDULING": 2,
     "IN_PRODUCTION": 3,
+    "WAIT_FACTORY_SHIPMENT": 3,
     "FACTORY_SHIPPED": 4,
     "ARRIVED_DOMESTIC_WAREHOUSE": 5,
     "OVERSEAS_SHIPPED": 6,
     "OVERSEAS_ARRIVED": 7,
-    "DOMESTIC_FINISHED": 8,
-    "READY_STOCK_DIRECT": 8,
+    "OVERSEAS_WAREHOUSE_CONFIRMED": 8,
+    "DOMESTIC_FINISHED": 9,
+    "READY_STOCK_DIRECT": 9,
     "VOID_REQUESTED": 98,
     "VOIDED": 99,
     "CANCELLED": 99,
@@ -175,12 +200,14 @@ STATUS_FLOW_RANK = {
     "CREATED": 1,
     "SCHEDULING": 2,
     "IN_PRODUCTION": 3,
+    "WAIT_FACTORY_SHIPMENT": 3,
     "FACTORY_SHIPPED": 4,
     "ARRIVED_DOMESTIC_WAREHOUSE": 5,
     "OVERSEAS_SHIPPED": 6,
     "OVERSEAS_ARRIVED": 7,
-    "DOMESTIC_FINISHED": 8,
-    "READY_STOCK_DIRECT": 8,
+    "OVERSEAS_WAREHOUSE_CONFIRMED": 8,
+    "DOMESTIC_FINISHED": 9,
+    "READY_STOCK_DIRECT": 9,
 }
 # 允许从任意业务状态直接进入的终态/申请态。
 TERMINAL_STATUSES = {"VOID_REQUESTED", "VOIDED", "CANCELLED"}
@@ -189,6 +216,8 @@ TERMINAL_STATUSES = {"VOID_REQUESTED", "VOIDED", "CANCELLED"}
 def _validate_manual_status_transition(from_status: str, to_status: str) -> None:
     if to_status not in STATUS_RANK:
         raise ValueError("INVALID_ORDER_STATUS")
+    if to_status == "OVERSEAS_WAREHOUSE_CONFIRMED":
+        raise ValueError("WAREHOUSE_RECEIPT_ACTION_REQUIRED")
     if to_status in TERMINAL_STATUSES:
         return
     from_rank = STATUS_FLOW_RANK.get(from_status)
@@ -197,6 +226,12 @@ def _validate_manual_status_transition(from_status: str, to_status: str) -> None
         raise ValueError("INVALID_ORDER_STATUS_TRANSITION")
     if to_rank - from_rank > 1:
         raise ValueError("INVALID_ORDER_STATUS_TRANSITION")
+
+
+def _resolve_purchase_confirmation_status(purchase_source: str | None) -> str:
+    if purchase_source == "FACTORY_PREORDER":
+        return "WAIT_FACTORY_SHIPMENT"
+    return "CREATED"
 
 
 def _generate_order_no() -> str:
@@ -566,6 +601,142 @@ def _replace_order_items(
     _create_order_items(db, order_id=order_id, items=items)
 
 
+def _normalize_locked_order_item_value(value) -> str:
+    return str(value or "").strip().casefold()
+
+
+def _assert_purchase_confirmed_order_items_unchanged(
+    existing_items: list[OrderItem],
+    item_updates: list[dict],
+) -> None:
+    if len(existing_items) != len(item_updates):
+        raise ValueError("PURCHASE_CONFIRMED_ITEM_LOCKED")
+
+    for existing_item, item_update in zip(existing_items, item_updates):
+        text_fields = ("product_name", "product_code", "goods_name", "color")
+        if any(
+            _normalize_locked_order_item_value(getattr(existing_item, field_name))
+            != _normalize_locked_order_item_value(item_update.get(field_name))
+            for field_name in text_fields
+        ):
+            raise ValueError("PURCHASE_CONFIRMED_ITEM_LOCKED")
+        if int(existing_item.quantity) != int(item_update.get("quantity") or 0):
+            raise ValueError("PURCHASE_CONFIRMED_ITEM_LOCKED")
+
+
+def _update_purchase_confirmed_order_items(
+    existing_items: list[OrderItem],
+    item_updates: list[dict],
+) -> None:
+    for existing_item, item_update in zip(existing_items, item_updates):
+        existing_item.order_amount = item_update.get("order_amount")
+        existing_item.remark = item_update.get("remark")
+
+
+def _assert_purchase_confirmed_order_summary_unchanged(order: Order, update_data: dict) -> None:
+    for field_name in ("product_name", "product_code", "goods_name", "color"):
+        if field_name not in update_data:
+            continue
+        if _normalize_locked_order_item_value(getattr(order, field_name)) != _normalize_locked_order_item_value(
+            update_data[field_name]
+        ):
+            raise ValueError("PURCHASE_CONFIRMED_ITEM_LOCKED")
+
+    if "quantity" in update_data and int(update_data["quantity"]) != int(order.quantity):
+        raise ValueError("PURCHASE_CONFIRMED_ITEM_LOCKED")
+
+
+def _assert_factory_preorder_request_summary_unchanged(order: Order, update_data: dict) -> None:
+    for field_name in ("product_name", "product_code", "goods_name", "color", "country"):
+        if field_name not in update_data:
+            continue
+        if _normalize_locked_order_item_value(getattr(order, field_name)) != _normalize_locked_order_item_value(
+            update_data[field_name]
+        ):
+            raise ValueError("FACTORY_PREORDER_REQUEST_ITEM_LOCKED")
+
+
+def _assert_factory_preorder_request_items_unchanged(
+    existing_items: list[OrderItem],
+    item_updates: list[dict],
+) -> None:
+    if len(existing_items) != len(item_updates):
+        raise ValueError("FACTORY_PREORDER_REQUEST_ITEM_LOCKED")
+    for existing_item, item_update in zip(existing_items, item_updates):
+        if any(
+            _normalize_locked_order_item_value(getattr(existing_item, field_name))
+            != _normalize_locked_order_item_value(item_update.get(field_name))
+            for field_name in ("product_name", "product_code", "goods_name", "color")
+        ):
+            raise ValueError("FACTORY_PREORDER_REQUEST_ITEM_LOCKED")
+
+
+def _assert_order_item_amounts_present(order_items: list[OrderItem]) -> None:
+    if order_items and any(item.order_amount is None or float(item.order_amount) <= 0 for item in order_items):
+        raise ValueError("ORDER_ITEM_AMOUNT_REQUIRED")
+
+
+def _apply_purchase_confirmation_quantity_adjustments(
+    order_items: list[OrderItem],
+    adjustments: list,
+    *,
+    operator_id: int | None,
+    operator_name: str | None,
+) -> int:
+    items_by_id = {int(item.id): item for item in order_items}
+    seen_item_ids: set[int] = set()
+    for request in adjustments:
+        item_id = int(request.order_item_id)
+        if item_id in seen_item_ids:
+            raise ValueError("DUPLICATE_ORDER_ITEM_QUANTITY_ADJUSTMENT")
+        seen_item_ids.add(item_id)
+        order_item = items_by_id.get(item_id)
+        if order_item is None:
+            raise ValueError("ORDER_ITEM_NOT_FOUND")
+        confirmed_quantity = int(request.quantity)
+        current_quantity = int(order_item.quantity or 0)
+        if confirmed_quantity == current_quantity:
+            continue
+        reason = (request.quantity_change_reason or "").strip()
+        if order_item.original_quantity is None:
+            order_item.original_quantity = current_quantity
+        order_item.quantity = confirmed_quantity
+        order_item.quantity_change_reason = reason or None
+        order_item.quantity_changed_by = operator_id
+        order_item.quantity_changed_by_name = operator_name
+        order_item.quantity_changed_at = datetime.now()
+    return sum(int(item.quantity or 0) for item in order_items)
+
+
+def _apply_overseas_warehouse_receipts(order_items: list[OrderItem], receipts: list) -> None:
+    items_by_id = {int(item.id): item for item in order_items}
+    received_by_id: dict[int, int] = {}
+    for request in receipts:
+        item_id = int(request.order_item_id)
+        if item_id in received_by_id:
+            raise ValueError("DUPLICATE_WAREHOUSE_RECEIPT_ITEM")
+        if item_id not in items_by_id:
+            raise ValueError("ORDER_ITEM_NOT_FOUND")
+        received_by_id[item_id] = int(request.received_qty)
+    if set(received_by_id) != set(items_by_id):
+        raise ValueError("WAREHOUSE_RECEIPTS_INCOMPLETE")
+    for item_id, received_qty in received_by_id.items():
+        order_item = items_by_id[item_id]
+        previous_quantity = int(order_item.quantity or 0)
+        previous_amount = order_item.order_amount
+        order_item.warehouse_receipt_previous_qty = previous_quantity
+        order_item.overseas_warehouse_received_qty = received_qty
+        order_item.quantity = received_qty
+        if previous_amount is not None:
+            if previous_quantity <= 0:
+                raise ValueError("WAREHOUSE_RECEIPT_UNIT_PRICE_UNAVAILABLE")
+            unit_price = Decimal(str(previous_amount)) / Decimal(previous_quantity)
+            order_item.order_amount = (unit_price * Decimal(received_qty)).quantize(
+                Decimal("0.01"),
+                rounding=ROUND_HALF_UP,
+            )
+
+
 def hydrate_order_item_summary(db: Session, order: Order) -> Order:
     items = list_order_items(db, order.id)
     return _attach_order_item_summary(order, items, fallback_order_amount=order.order_amount)
@@ -825,6 +996,8 @@ def _get_transit_source_type(provider_code: str | None) -> str:
         return "BEST800"
     if normalized == BAOHAN_PROVIDER_CODE:
         return "BAOHAN"
+    if normalized == AMYIGO_PROVIDER_CODE:
+        return "AMYIGO"
     return "MULUPOST"
 
 
@@ -1166,6 +1339,12 @@ def _promote_order_to_factory_shipped(
 ):
     old_status = order.current_status
     if STATUS_RANK.get(old_status, 0) >= STATUS_RANK["FACTORY_SHIPPED"]:
+        sync_factory_preorder_from_child_order(
+            db,
+            order.id,
+            operator_id=operator_id,
+            operator_name=operator_name,
+        )
         return
 
     order.current_status = "FACTORY_SHIPPED"
@@ -1187,7 +1366,13 @@ def _promote_order_to_factory_shipped(
         trigger_by=operator_id,
         trigger_by_name=operator_name,
         trigger_remark=remark,
-        )
+    )
+    sync_factory_preorder_from_child_order(
+        db,
+        order.id,
+        operator_id=operator_id,
+        operator_name=operator_name,
+    )
 
 
 def _should_default_payment_status_to_unpaid(order: Order, new_status: str) -> bool:
@@ -1234,6 +1419,12 @@ def _move_order_to_status(
 ):
     old_status = order.current_status
     if old_status == new_status:
+        sync_factory_preorder_from_child_order(
+            db,
+            order.id,
+            operator_id=operator_id,
+            operator_name=operator_name,
+        )
         return
 
     order.current_status = new_status
@@ -1262,6 +1453,12 @@ def _move_order_to_status(
         trigger_by=operator_id,
         trigger_by_name=operator_name,
         trigger_remark=remark,
+    )
+    sync_factory_preorder_from_child_order(
+        db,
+        order.id,
+        operator_id=operator_id,
+        operator_name=operator_name,
     )
 
 
@@ -1459,6 +1656,7 @@ def get_order_by_id(db: Session, order_id: int, *, hydrate_items: bool = True) -
 def find_duplicate_orders(
     db: Session,
     *,
+    user,
     product_code: str,
     color: str,
     country: str,
@@ -1481,6 +1679,7 @@ def find_duplicate_orders(
         .filter(Order.id.in_(item_order_ids))
         .order_by(Order.created_at.desc(), Order.id.desc())
     )
+    query = apply_order_visibility_filter(query, user)
     orders = hydrate_order_item_summaries(db, query.limit(limit).all())
     total = query.count()
     return orders, total
@@ -1564,7 +1763,7 @@ def create_order_tracking_number(
     if existing_tracking is not None:
         raise ValueError("DUPLICATE_TRACKING_NO")
 
-    factory_ship_date = payload.factory_ship_date or order.factory_ship_date or datetime.now()
+    factory_ship_date = payload.factory_ship_date or order.factory_ship_date
     if order.factory_ship_date != factory_ship_date:
         _create_change_log(
             db,
@@ -1909,6 +2108,7 @@ def create_orders_batch(db: Session, payload: BatchOrderCreateRequest) -> Order:
         erp_warehouse_region=payload.erp_warehouse_region,
         erp_warehouse_address=payload.erp_warehouse_address,
         supplier_name=payload.supplier_name,
+        requested_factory_preorder_id=payload.factory_preorder_request_id,
         order_amount=summary["order_amount"],
         first_leg_fee_amount=payload.first_leg_fee_amount,
         purchase_confirm_status=payload.purchase_confirm_status,
@@ -1961,6 +2161,31 @@ def update_order(db: Session, order_id: int, payload: OrderUpdateRequest) -> Ord
     updated_by_name = update_data.pop("updated_by_name", None)
     item_updates = update_data.pop("items", None)
     old_status = order.current_status
+    purchase_confirmed_items: list[OrderItem] | None = None
+
+    if order.requested_factory_preorder_id is not None and order.purchase_confirm_status == 0:
+        _assert_factory_preorder_request_summary_unchanged(order, update_data)
+        if item_updates is None:
+            current_items = list_order_items(db, order.id)
+            if len(current_items) != 1 and "quantity" in update_data:
+                raise ValueError("FACTORY_PREORDER_REQUEST_ITEM_LOCKED")
+            requested_items = [
+                {
+                    "product_code": item.product_code,
+                    "color": item.color,
+                    "quantity": update_data.get("quantity", item.quantity) if len(current_items) == 1 else item.quantity,
+                }
+                for item in current_items
+            ]
+            validate_factory_preorder_order_request(
+                db,
+                order.requested_factory_preorder_id,
+                update_data.get("country", order.country),
+                requested_items,
+            )
+
+    if order.purchase_confirm_status == 1 and item_updates is None:
+        _assert_purchase_confirmed_order_summary_unchanged(order, update_data)
 
     if "current_status" in update_data and update_data["current_status"] != old_status:
         _validate_manual_status_transition(old_status, update_data["current_status"])
@@ -1985,6 +2210,32 @@ def update_order(db: Session, order_id: int, payload: OrderUpdateRequest) -> Ord
             }
             for item in item_updates
         ]
+        if order.purchase_confirm_status == 1:
+            purchase_confirmed_items = list_order_items(db, order.id)
+            _assert_purchase_confirmed_order_items_unchanged(purchase_confirmed_items, normalized_items)
+            normalized_items = [
+                {
+                    "product_name": existing_item.product_name,
+                    "product_code": existing_item.product_code,
+                    "goods_name": existing_item.goods_name,
+                    "quantity": existing_item.quantity,
+                    "color": existing_item.color,
+                    "order_amount": item_update.get("order_amount"),
+                    "remark": item_update.get("remark"),
+                }
+                for existing_item, item_update in zip(purchase_confirmed_items, normalized_items)
+            ]
+        elif order.requested_factory_preorder_id is not None:
+            _assert_factory_preorder_request_items_unchanged(
+                list_order_items(db, order.id),
+                normalized_items,
+            )
+            validate_factory_preorder_order_request(
+                db,
+                order.requested_factory_preorder_id,
+                update_data.get("country", order.country),
+                normalized_items,
+            )
         summary = _build_order_summary_from_items(
             [
                 OrderItem(
@@ -2041,13 +2292,16 @@ def update_order(db: Session, order_id: int, payload: OrderUpdateRequest) -> Ord
             )
 
     if item_updates is not None:
-        _replace_order_items(
-            db,
-            order_id=order.id,
-            items=normalized_items,
-            operator_id=updated_by,
-            operator_name=updated_by_name,
-        )
+        if purchase_confirmed_items is not None:
+            _update_purchase_confirmed_order_items(purchase_confirmed_items, normalized_items)
+        else:
+            _replace_order_items(
+                db,
+                order_id=order.id,
+                items=normalized_items,
+                operator_id=updated_by,
+                operator_name=updated_by_name,
+            )
 
     if updated_by is not None:
         order.updated_by = updated_by
@@ -2063,6 +2317,20 @@ def update_order(db: Session, order_id: int, payload: OrderUpdateRequest) -> Ord
             trigger_by_name=updated_by_name,
             trigger_remark="更新订单状态",
         )
+
+    if order.current_status in {"CANCELLED", "VOIDED"} or order.is_cancelled == 1:
+        if order.is_cancelled != 1:
+            _create_change_log(
+                db,
+                order_id=order.id,
+                field_name="is_cancelled",
+                old_value=order.is_cancelled,
+                new_value=1,
+                changed_by=updated_by,
+                changed_by_name=updated_by_name,
+            )
+            order.is_cancelled = 1
+        release_order_factory_preorders(db, order.id)
 
     if "erp_storage_no" in update_data and update_data["erp_storage_no"]:
         _apply_storage_no_status_flow(
@@ -2087,6 +2355,14 @@ def update_order(db: Session, order_id: int, payload: OrderUpdateRequest) -> Ord
             operator_id=updated_by,
             operator_name=updated_by_name,
             trigger_type="ERP" if updated_by is None else "MANUAL",
+        )
+
+    if order.factory_preorder_id is not None:
+        sync_factory_preorder_from_child_order(
+            db,
+            order.id,
+            operator_id=updated_by,
+            operator_name=updated_by_name,
         )
 
     db.commit()
@@ -2283,6 +2559,8 @@ def ensure_local_order_erp_fields(
             lookup_result = lookup_best800_tracking(db, selected_transit_config, first_tracking.tracking_no)
         elif selected_transit_config.provider_code == BAOHAN_PROVIDER_CODE:
             lookup_result = lookup_baohan_tracking(selected_transit_config, first_tracking.tracking_no)
+        elif selected_transit_config.provider_code == AMYIGO_PROVIDER_CODE:
+            lookup_result = lookup_amyigo_tracking(db, selected_transit_config, first_tracking.tracking_no)
         else:
             lookup_result = lookup_mulupost_tracking(selected_transit_config, first_tracking.tracking_no)
     except Exception as exc:  # noqa: BLE001
@@ -2294,7 +2572,7 @@ def ensure_local_order_erp_fields(
         db.commit()
         return order
 
-    payload = OrderErpSyncRequest(
+    sync_fields = dict(
         erp_shipping_no=lookup_result.shipping_no if lookup_result.matched else None,
         erp_departure_time=_parse_transit_datetime(
             lookup_result.estimated_departure or lookup_result.departure_time
@@ -2310,6 +2588,10 @@ def ensure_local_order_erp_fields(
         operator_id=operator_id,
         operator_name=operator_name,
     )
+    freight_fee = getattr(lookup_result, "freight_fee", None)
+    if lookup_result.matched and freight_fee is not None:
+        sync_fields["first_leg_fee_amount"] = freight_fee
+    payload = OrderErpSyncRequest(**sync_fields)
     synced_order = sync_order_erp_fields(
         db,
         order.id,
@@ -2333,6 +2615,9 @@ def ensure_local_order_erp_fields(
             "departure_time": lookup_result.departure_time,
             "estimated_arrival": lookup_result.estimated_arrival,
             "delivered_time": lookup_result.delivered_time,
+            "tracking_events": getattr(lookup_result, "tracking_events", None),
+            "shipping_channel": getattr(lookup_result, "shipping_channel", None),
+            "freight_fee": freight_fee,
         },
     )
     db.commit()
@@ -2406,11 +2691,51 @@ def apply_order_action(
     new_status = action["to_status"]
 
     if action_code == "CONFIRM_PURCHASE":
-        if not (order.supplier_name or "").strip():
+        if not payload.factory_preorder_allocations and not (order.supplier_name or "").strip():
             raise ValueError("SUPPLIER_REQUIRED")
         if order.order_amount is None or float(order.order_amount) <= 0:
             raise ValueError("ORDER_AMOUNT_REQUIRED")
+        _assert_order_item_amounts_present(list_order_items(db, order.id))
         if order.purchase_confirm_status != 1:
+            purchase_items = list_order_items(db, order.id)
+            old_order_quantity = int(order.quantity or 0)
+            order.quantity = _apply_purchase_confirmation_quantity_adjustments(
+                purchase_items,
+                payload.quantity_adjustments,
+                operator_id=payload.operator_id,
+                operator_name=payload.operator_name,
+            )
+            if old_order_quantity != int(order.quantity or 0):
+                _create_change_log(
+                    db,
+                    order_id=order.id,
+                    field_name="quantity",
+                    old_value=old_order_quantity,
+                    new_value=order.quantity,
+                    changed_by=payload.operator_id,
+                    changed_by_name=payload.operator_name,
+                )
+            old_supplier_name = order.supplier_name
+            factory_preorder_id, purchase_source = reserve_order_factory_preorders(
+                db,
+                order,
+                payload.factory_preorder_allocations,
+                operator_id=payload.operator_id,
+                operator_name=payload.operator_name,
+            )
+            order.factory_preorder_id = factory_preorder_id
+            order.purchase_source = purchase_source
+            purchase_confirm_status = _resolve_purchase_confirmation_status(purchase_source)
+            if old_supplier_name != order.supplier_name:
+                _create_change_log(
+                    db,
+                    order_id=order.id,
+                    field_name="supplier_name",
+                    old_value=old_supplier_name,
+                    new_value=order.supplier_name,
+                    changed_by=payload.operator_id,
+                    changed_by_name=payload.operator_name,
+                )
             _create_change_log(
                 db,
                 order_id=order.id,
@@ -2421,6 +2746,28 @@ def apply_order_action(
                 changed_by_name=payload.operator_name,
             )
             order.purchase_confirm_status = 1
+            if order.current_status != purchase_confirm_status:
+                purchase_confirm_old_status = order.current_status
+                order.current_status = purchase_confirm_status
+                _create_change_log(
+                    db,
+                    order_id=order.id,
+                    field_name="current_status",
+                    old_value=purchase_confirm_old_status,
+                    new_value=purchase_confirm_status,
+                    changed_by=payload.operator_id,
+                    changed_by_name=payload.operator_name,
+                )
+                _create_status_log(
+                    db,
+                    order=order,
+                    from_status=purchase_confirm_old_status,
+                    to_status=purchase_confirm_status,
+                    trigger_type="ACTION",
+                    trigger_by=payload.operator_id,
+                    trigger_by_name=payload.operator_name,
+                    trigger_remark="采购确认使用工厂备货，跳过排产与生产",
+                )
             _apply_default_unpaid_payment_status(
                 db,
                 order=order,
@@ -2436,6 +2783,12 @@ def apply_order_action(
             )
         if payload.operator_id is not None:
             order.updated_by = payload.operator_id
+        sync_factory_preorder_from_child_order(
+            db,
+            order.id,
+            operator_id=payload.operator_id,
+            operator_name=payload.operator_name,
+        )
         db.commit()
         db.refresh(order)
         return order
@@ -2451,6 +2804,34 @@ def apply_order_action(
 
     if action_code == "REQUEST_VOID" and not (payload.remark or "").strip():
         raise ValueError("VOID_REASON_REQUIRED")
+
+    if action_code == "CONFIRM_OVERSEAS_WAREHOUSE_RECEIPT":
+        receipt_items = list_order_items(db, order.id)
+        old_order_quantity = int(order.quantity or 0)
+        old_order_amount = order.order_amount
+        _apply_overseas_warehouse_receipts(receipt_items, payload.warehouse_receipts)
+        apply_factory_preorder_warehouse_receipts(db, receipt_items)
+        _attach_order_item_summary(order, receipt_items, fallback_order_amount=order.order_amount)
+        if old_order_quantity != int(order.quantity or 0):
+            _create_change_log(
+                db,
+                order_id=order.id,
+                field_name="quantity",
+                old_value=old_order_quantity,
+                new_value=order.quantity,
+                changed_by=payload.operator_id,
+                changed_by_name=payload.operator_name,
+            )
+        if old_order_amount != order.order_amount:
+            _create_change_log(
+                db,
+                order_id=order.id,
+                field_name="order_amount",
+                old_value=old_order_amount,
+                new_value=order.order_amount,
+                changed_by=payload.operator_id,
+                changed_by_name=payload.operator_name,
+            )
 
     if old_status != new_status:
         order.current_status = new_status
@@ -2498,6 +2879,9 @@ def apply_order_action(
             )
             order.cancel_reason = payload.remark
 
+    if action_code in {"CANCEL_ORDER", "VOID_ORDER"}:
+        release_order_factory_preorders(db, order.id)
+
     if payload.operator_id is not None:
         order.updated_by = payload.operator_id
 
@@ -2520,6 +2904,13 @@ def apply_order_action(
             operator_name=payload.operator_name,
             trigger_type="ACTION",
         )
+
+    sync_factory_preorder_from_child_order(
+        db,
+        order.id,
+        operator_id=payload.operator_id,
+        operator_name=payload.operator_name,
+    )
 
     db.commit()
     db.refresh(order)

@@ -236,7 +236,7 @@
 
             <div class="table-card__footer">
               <span>共 {{ transitTotal }} 条</span>
-              <span>支持按不同中转仓模板扩展抓取规则，当前已支持 Mulupost 和百世快递。</span>
+              <span>支持按不同中转仓模板扩展抓取规则，当前已支持 Mulupost、百世快递、宝涵物流和鲲运物流。</span>
             </div>
 
             <div class="pager">
@@ -853,11 +853,14 @@ const BEST800_PROVIDER_CODE = "best800";
 const BEST800_PROVIDER_NAME = "百世快递";
 const BAOHAN_PROVIDER_CODE = "baohan";
 const BAOHAN_PROVIDER_NAME = "宝涵物流";
+const AMYIGO_PROVIDER_CODE = "amyigo";
+const AMYIGO_PROVIDER_NAME = "鲲运物流";
 
 const TRANSIT_PROVIDER_OPTIONS = [
   { value: MULUPOST_PROVIDER_CODE, label: MULUPOST_PROVIDER_NAME, provider_name: MULUPOST_PROVIDER_NAME },
   { value: BEST800_PROVIDER_CODE, label: BEST800_PROVIDER_NAME, provider_name: BEST800_PROVIDER_NAME },
-  { value: BAOHAN_PROVIDER_CODE, label: BAOHAN_PROVIDER_NAME, provider_name: BAOHAN_PROVIDER_NAME }
+  { value: BAOHAN_PROVIDER_CODE, label: BAOHAN_PROVIDER_NAME, provider_name: BAOHAN_PROVIDER_NAME },
+  { value: AMYIGO_PROVIDER_CODE, label: AMYIGO_PROVIDER_NAME, provider_name: AMYIGO_PROVIDER_NAME }
 ];
 
 function formatCustomerPreview(value) {
