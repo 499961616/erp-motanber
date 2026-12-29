@@ -1785,23 +1785,21 @@ def release_order_factory_preorders(
 
 def list_order_factory_preorder_allocations(
     db: Session,
-    order_id: int,
+    order: Order,
 ) -> list[FactoryPreorderAllocationResponse]:
     rows = (
         db.query(FactoryPreorderAllocation)
-        .filter(FactoryPreorderAllocation.order_id == order_id)
+        .filter(FactoryPreorderAllocation.order_id == order.id)
         .order_by(FactoryPreorderAllocation.id.asc())
         .all()
     )
-    order = db.query(Order).filter(Order.id == order_id).first()
-    order_no = order.order_no if order else None
     preorder_ids = {row.preorder_id for row in rows}
     preorder_by_id = {
         preorder.id: preorder
         for preorder in db.query(FactoryPreorder).filter(FactoryPreorder.id.in_(preorder_ids)).all()
     } if preorder_ids else {}
     return [
-        _build_allocation_response(row, order_no, preorder_by_id.get(row.preorder_id))
+        _build_allocation_response(row, order.order_no, preorder_by_id.get(row.preorder_id))
         for row in rows
     ]
 

@@ -507,7 +507,7 @@ def _build_order_detail_response(db: Session, order, user: User) -> OrderDetailR
     ]
     payload["available_actions"] = _get_visible_order_actions(order, user)
     payload["factory_preorder_allocations"] = [
-        item.model_dump() for item in list_order_factory_preorder_allocations(db, order.id)
+        item.model_dump() for item in list_order_factory_preorder_allocations(db, order)
     ] if (_is_admin(user) or _is_purchaser(user)) else []
     payload["factory_preorder_context"] = (
         get_order_factory_preorder_context(db, order.id)
