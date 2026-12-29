@@ -226,7 +226,7 @@ def create_captcha_balance_low_notifications(
     return created
 
 
-def list_user_notifications(db: Session, *, user: User, page: int, page_size: int):
+def _user_notifications(db: Session, user: User):
     latest_order_notification_ids = (
         db.query(func.max(NotifyRecord.id).label("id"))
         .filter(
@@ -238,7 +238,7 @@ def list_user_notifications(db: Session, *, user: User, page: int, page_size: in
         .subquery()
     )
 
-    query = (
+    return (
         db.query(NotifyRecord)
         .filter(
             NotifyRecord.notify_channel == "INTERNAL",
@@ -248,12 +248,20 @@ def list_user_notifications(db: Session, *, user: User, page: int, page_size: in
                 NotifyRecord.id.in_(db.query(latest_order_notification_ids.c.id)),
             ),
         )
-        .order_by(NotifyRecord.created_at.desc(), NotifyRecord.id.desc())
     )
-    total, unread_total = query.order_by(None).with_entities(
+
+
+def count_unread_notifications(db: Session, user: User) -> int:
+    return _user_notifications(db, user).filter(NotifyRecord.is_read != 1).with_entities(func.count()).scalar()
+
+
+def list_user_notifications(db: Session, *, user: User, page: int, page_size: int):
+    query = _user_notifications(db, user)
+    total, unread_total = query.with_entities(
         func.count(), func.count(case((NotifyRecord.is_read != 1, 1)))
     ).one()
-    items = query.offset((page - 1) * page_size).limit(page_size).all()
+    items = (query.order_by(NotifyRecord.created_at.desc(), NotifyRecord.id.desc())
+             .offset((page - 1) * page_size).limit(page_size).all())
     return items, total, unread_total
 
 
