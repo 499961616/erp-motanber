@@ -5127,6 +5127,8 @@ watch(
 
 onMounted(async () => {
   applyFiltersFromRouteQuery();
+  await nextTick();
+  clearTimeout(searchDebounceTimer);
   await Promise.all([fetchOrderFormOptions(), fetchOrders()]);
   await openFactoryPreorderRequestFromRoute();
   await openOrderDetailFromRouteQuery();
