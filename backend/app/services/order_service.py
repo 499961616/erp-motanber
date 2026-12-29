@@ -1686,14 +1686,11 @@ def find_duplicate_orders(
 
 
 def _fetch_log_page(query, page: int, page_size: int):
-    total = query.count()
-    items = (
-        query
-        .offset((page - 1) * page_size)
-        .limit(page_size)
-        .all()
-    )
-    return items, total
+    offset = (page - 1) * page_size
+    items = query.offset(offset).limit(page_size).all()
+    if len(items) < page_size and (page == 1 or items):
+        return items, offset + len(items)
+    return items, query.order_by(None).count()
 
 
 def get_order_logs(
