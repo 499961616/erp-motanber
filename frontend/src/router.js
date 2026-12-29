@@ -11,7 +11,6 @@ const NotificationPage = () => import("./views/NotificationPage.vue");
 const BasicSettingsPage = () => import("./views/BasicSettingsPage.vue");
 const SystemSettingsPage = () => import("./views/SystemSettingsPage.vue");
 const UserManagementPage = () => import("./views/UserManagementPage.vue");
-const OrderPurchaseAllocationPrototype = () => import("./views/OrderPurchaseAllocationPrototype.vue");
 
 const routes = [
   {
@@ -81,7 +80,8 @@ const routes = [
   }
 ];
 
-if (import.meta.env.DEV) {
+const [OrderPurchaseAllocationPrototype] = Object.values(import.meta.glob("./views/OrderPurchaseAllocationPrototype.vue"));
+if (import.meta.env.DEV && OrderPurchaseAllocationPrototype) {
   routes.push({
     path: "/prototype/purchase-allocation",
     name: "purchase-allocation-prototype",
