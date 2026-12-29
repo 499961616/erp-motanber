@@ -112,10 +112,11 @@ def _filter_order_location_options(db: Session, current_user, countries, warehou
 def get_order_form_options(
     db: Session = Depends(get_db),
     current_user = Depends(get_current_user),
+    include_shipping: bool = True,
 ):
     product_items = list_product_catalog_items(db)
-    shipping_companies = list_active_shipping_companies(db)
-    transit_warehouses = list_active_transit_warehouse_configs(db)
+    shipping_companies = list_active_shipping_companies(db) if include_shipping else []
+    transit_warehouses = list_active_transit_warehouse_configs(db) if include_shipping else []
     options = list_order_form_options(db)
     countries, warehouse_regions = _filter_order_location_options(
         db,

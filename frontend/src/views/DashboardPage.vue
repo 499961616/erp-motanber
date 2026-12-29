@@ -1083,7 +1083,7 @@ async function fetchNotificationsList() {
 
 async function fetchProductTree() {
   try {
-    const response = await getOrderFormOptions();
+    const response = await getOrderFormOptions({ include_shipping: false });
     productTree.value = response.product_tree || [];
   } catch {
     productTree.value = [];

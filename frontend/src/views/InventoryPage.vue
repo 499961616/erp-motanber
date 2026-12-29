@@ -767,7 +767,7 @@ function resetStockDialog() {
 }
 
 async function loadBaseOptions() {
-  const response = await getOrderFormOptions();
+  const response = await getOrderFormOptions({ include_shipping: false });
   productTree.value = response.product_tree || [];
   countryOptions.value = response.local_countries || [];
   warehouseRegionOptions.value = response.warehouse_regions || [];
