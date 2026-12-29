@@ -1,8 +1,9 @@
 import request from "../utils/request";
 
-export function getOrderFormOptions() {
+export function getOrderFormOptions(params) {
   return request({
     url: "/configs/order-form-options",
+    params,
     method: "get"
   });
 }
