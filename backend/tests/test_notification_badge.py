@@ -43,10 +43,11 @@ def test_badge_matches_list_in_one_query(user_id, expected):
             page = client.get("/notifications?page=1&page_size=1")
             before = len(sql)
             sql.clear()
-            badge = client.get("/notifications/unread-count")
+            badge = client.get("/notifications?page=1&page_size=1&count_only=true")
             assert badge.status_code == page.status_code == 200
-            assert badge.json() == {"unread_total": expected}
+            assert badge.json() == {**page.json(), "items": []}
+            assert len(page.json()["items"]) == int(user_id != 3)
             assert page.json()["unread_total"] == expected
             assert len(sql) == 1
-            assert len(badge.content) < len(page.content)
+            assert len(badge.content) <= len(page.content)
             print(user_id, "SQL", before, len(sql), "bytes", len(page.content), len(badge.content))

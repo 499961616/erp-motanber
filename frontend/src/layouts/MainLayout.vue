@@ -219,7 +219,7 @@ import { useRoute, useRouter } from "vue-router";
 import { ElMessage } from "element-plus";
 import { ArrowDown, Bell } from "@element-plus/icons-vue";
 
-import { emitNotificationChanged, getUnreadCount, getPopupNotifications, markNotificationRead, NOTIFICATION_CHANGED_EVENT } from '../api/notification';
+import { emitNotificationChanged, getNotifications, getPopupNotifications, markNotificationRead, NOTIFICATION_CHANGED_EVENT } from '../api/notification';
 import { changeCurrentUserPassword } from "../api/user";
 import { clearAuth, hasAnyRole } from "../utils/auth";
 import { formatDateTime } from "../utils/common";
@@ -410,7 +410,11 @@ async function submitPasswordDialog() {
 }
 async function fetchUnreadCount() {
   try {
-    const response = await getUnreadCount();
+    const response = await getNotifications({
+      page: 1,
+      page_size: 1,
+      count_only: true
+    });
     notificationStore.setUnreadCount(Number(response.unread_total || 0));
   } catch {
     notificationStore.setUnreadCount(0);

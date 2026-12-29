@@ -14,7 +14,6 @@ from app.schemas.notification import (
     NotificationReadResponse,
 )
 from app.services.notification_service import (
-    count_unread_notifications,
     create_admin_notifications,
     list_popup_pending_notifications,
     list_user_notifications,
@@ -59,8 +58,11 @@ def get_notifications(
     page_size: int = Query(50, ge=1, le=100),
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
+    count_only: bool = False,
 ):
-    items, total, unread_total = list_user_notifications(db, user=user, page=page, page_size=page_size)
+    items, total, unread_total = list_user_notifications(
+        db, user=user, page=page, page_size=page_size, count_only=count_only,
+    )
     order_ids = {item.order_id for item in items if item.order_id}
     order_numbers = {}
     if order_ids:
@@ -70,14 +72,6 @@ def get_notifications(
         total=total,
         unread_total=unread_total,
     )
-
-
-@router.get('/unread-count')
-def get_unread_count(
-    db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
-) -> dict[str, int]:
-    return {"unread_total": count_unread_notifications(db, user)}
 
 
 @router.get('/popup-pending', response_model=NotificationListResponse)

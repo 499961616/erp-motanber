@@ -10,13 +10,6 @@ export function getNotifications(params) {
   });
 }
 
-export function getUnreadCount() {
-  return request({
-    url: '/notifications/unread-count',
-    method: 'get'
-  });
-}
-
 export function getPopupNotifications() {
   return request({
     url: '/notifications/popup-pending',
