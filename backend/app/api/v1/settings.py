@@ -55,18 +55,6 @@ def _ensure_config_type(config_type: str) -> str:
     return config_type
 
 
-def _build_product_catalog_response_item(db: Session, item_id: int) -> ProductCatalogManageItem:
-    items = list_all_product_catalog_items(db)
-    groups = build_product_catalog_groups(items)
-    target = next(
-        (item for item in groups if item["id"] == item_id),
-        None,
-    )
-    if target is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product catalog item not found")
-    return ProductCatalogManageItem.model_validate(target)
-
-
 @router.get("/config-options/{config_type}", response_model=ConfigOptionManageListResponse)
 def get_manage_config_options(
     config_type: str,
@@ -299,7 +287,7 @@ def create_manage_product_catalog(
     _: User = Depends(settings_user),
 ):
     item = create_product_catalog_item(db, payload)
-    return _build_product_catalog_response_item(db, item.id)
+    return ProductCatalogManageItem.model_validate(item, from_attributes=True)
 
 
 @router.put("/product-catalog/{item_id}", response_model=ProductCatalogManageItem)
@@ -312,7 +300,7 @@ def update_manage_product_catalog(
     item = update_product_catalog_item(db, item_id=item_id, payload=payload)
     if item is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product catalog item not found")
-    return _build_product_catalog_response_item(db, item.id)
+    return ProductCatalogManageItem.model_validate(item, from_attributes=True)
 
 
 @router.delete("/product-catalog/{item_id}", status_code=status.HTTP_204_NO_CONTENT)
