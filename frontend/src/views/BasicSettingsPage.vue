@@ -447,7 +447,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref, watch } from "vue";
+import { computed, reactive, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { ElMessage, ElMessageBox } from "element-plus";
 import {
@@ -734,11 +734,20 @@ const summaryCards = computed(() => {
   ];
 });
 
+const loaded = new Set();
 watch(
   () => route.query.tab,
-  (tab) => {
+  async (tab) => {
     const matched = tabOptions.find((item) => item.key === tab);
     activeTab.value = matched?.key || "product-catalog";
+    const key = activeTab.value === "product-catalog" ? "productCatalog" : activeTab.value;
+    const required = key === "warehouse_region" ? [key, "country_type"] : [key];
+    await Promise.all(required.map(async (name) => {
+      if (loaded.has(name) || loading[name]) return;
+      if (name === "productCatalog") await fetchProductCatalog();
+      else await fetchConfigOptions(name);
+      loaded.add(name);
+    }));
   },
   { immediate: true }
 );
@@ -1332,12 +1341,6 @@ function exportProductCatalog() {
   ElMessage.success("导出成功");
 }
 
-onMounted(async () => {
-  await Promise.all([
-    fetchProductCatalog(),
-    ...configTabs.map((item) => fetchConfigOptions(item.key))
-  ]);
-});
 </script>
 
 <style scoped>
