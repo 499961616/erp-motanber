@@ -2731,13 +2731,6 @@ function resetForm() {
   formRef.value?.clearValidate();
 }
 
-watch(
-  () => [form.country, form.erp_warehouse_region, form.erp_warehouse_address],
-  () => {
-    refreshAllOrderItemInventories();
-  }
-);
-
 function resetTrackingForm() {
   trackingFormErrors.tracking_no = false;
   trackingForm.factory_ship_date = "";
@@ -3748,6 +3741,7 @@ async function openEditDialog(row) {
     inventory_request_id: 0,
     factory_available_qty: requestedPreorderAvailableQty(item.product_code, item.color)
   }));
+  if (isMultiItemEdit.value) refreshAllOrderItemInventories();
   await fetchAvailableProductOptions();
   if (!canManageCommercialFields.value) {
     form.supplier_name = "";
@@ -3759,7 +3753,6 @@ async function openEditDialog(row) {
     syncSkuSelectionFromForm();
   } else {
     selectedSkuKey.value = "";
-    refreshAllOrderItemInventories();
   }
   await loadExistingAttachments(row.id);
   dialogVisible.value = true;
