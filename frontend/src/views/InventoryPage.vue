@@ -445,7 +445,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref, watch } from "vue";
+import { computed, nextTick, onMounted, reactive, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { ElMessage, ElMessageBox } from "element-plus";
 
@@ -522,6 +522,7 @@ const claimingStockId = ref(null);
 const unclaimingStockId = ref(null);
 const dashboardVisibilityUpdatingId = ref(null);
 let stockSearchDebounceTimer = null;
+let stockRequestStarted = false;
 
 const stockDialog = reactive({
   visible: false,
@@ -773,6 +774,8 @@ async function loadBaseOptions() {
 }
 
 async function loadStocks() {
+  clearTimeout(stockSearchDebounceTimer);
+  stockRequestStarted = true;
   const [productCode, color] = parseSkuKey(stockFilters.sku_key);
   loading.stocks = true;
   try {
@@ -840,7 +843,7 @@ function handleStockPageSizeChange() {
   loadStocks();
 }
 
-function resetStockFilters() {
+async function resetStockFilters() {
   stockFilters.keyword = "";
   stockFilters.sku_key = "";
   stockFilters.country = "";
@@ -849,6 +852,7 @@ function resetStockFilters() {
   stockFilters.low_stock_threshold = null;
   stockFilters.sort_by = "";
   stockFilters.sort_order = "";
+  await nextTick();
   handleStockSearch();
 }
 
@@ -1290,7 +1294,7 @@ async function openTransactionDrawer(row) {
 onMounted(async () => {
   applyFiltersFromRouteQuery();
   await loadBaseOptions();
-  await loadStocks();
+  if (!stockRequestStarted) await loadStocks();
 });
 </script>
 
