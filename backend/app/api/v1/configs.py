@@ -10,7 +10,7 @@ from app.schemas.config import (
     TransitWarehouseOptionItem,
 )
 from app.schemas.product_catalog import ProductTreeNode
-from app.services.config_service import list_options_by_type
+from app.services.config_service import list_order_form_options
 from app.services.product_catalog_service import (
     build_product_tree,
     list_product_catalog_items,
@@ -116,18 +116,17 @@ def get_order_form_options(
     product_items = list_product_catalog_items(db)
     shipping_companies = list_active_shipping_companies(db)
     transit_warehouses = list_active_transit_warehouse_configs(db)
-    countries = list_options_by_type(db, "country_type")
-    warehouse_regions = list_options_by_type(db, "warehouse_region")
+    options = list_order_form_options(db)
     countries, warehouse_regions = _filter_order_location_options(
         db,
         current_user,
-        countries,
-        warehouse_regions,
+        options["country_type"],
+        options["warehouse_region"],
     )
     return OrderFormOptionsResponse(
         product_lines=[
             ConfigOptionItem.model_validate(item)
-            for item in list_options_by_type(db, "product_line")
+            for item in options["product_line"]
         ],
         product_tree=build_product_tree(product_items),
         warehouse_regions=[
@@ -148,7 +147,7 @@ def get_order_form_options(
         ],
         suppliers=[
             ConfigOptionItem.model_validate(item)
-            for item in list_options_by_type(db, "supplier")
+            for item in options["supplier"]
         ],
     )
 
