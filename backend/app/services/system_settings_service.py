@@ -180,13 +180,13 @@ def _list_system_api_configs(
                 SystemApiConfig.remark.like(like_keyword),
             )
         )
-    total = query.count()
     items = (
         query.order_by(SystemApiConfig.status.desc(), SystemApiConfig.id.asc())
         .offset((page - 1) * page_size)
         .limit(page_size)
         .all()
     )
+    total = len(items) if page == 1 and len(items) < page_size else query.count()
     return items, total
 
 
