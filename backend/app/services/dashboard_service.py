@@ -1,6 +1,6 @@
 from datetime import datetime, timedelta
 
-from sqlalchemy import func
+from sqlalchemy import case, func
 from sqlalchemy.orm import Session
 
 from app.models.erp_stock_sync_job import ErpStockSyncJob
@@ -127,10 +127,8 @@ def _build_summary(
     db: Session,
     *,
     start_of_today: datetime,
-    sync_window_start: datetime,
-    low_stock_threshold: int = DEFAULT_LOW_STOCK_THRESHOLD,
+    low_stock_count: int,
     submit_user_id: int | None = None,
-    inventory_operator_id: int | None = None,
 ) -> DashboardSummary:
     today_order_count = (
         _apply_order_submit_user_filter(
@@ -145,15 +143,6 @@ def _build_summary(
             db.query(func.count(Order.id)).filter(Order.current_status.notin_(IN_PROGRESS_EXCLUDED_STATUSES)),
             submit_user_id,
         )
-        .scalar()
-        or 0
-    )
-    low_stock_count = (
-        _apply_inventory_operator_filter(
-            db.query(func.count(InventoryStock.id)),
-            inventory_operator_id,
-        )
-        .filter(InventoryStock.current_qty <= low_stock_threshold)
         .scalar()
         or 0
     )
@@ -268,27 +257,20 @@ def _build_inventory_health(
     low_stock_page_size: int = 10,
     inventory_operator_id: int | None = None,
 ) -> DashboardInventoryHealth:
-    total_current_qty, total_in_transit_qty = (
-        _apply_inventory_operator_filter(
-            db.query(
-                func.coalesce(func.sum(InventoryStock.current_qty), 0),
-                func.coalesce(func.sum(InventoryStock.in_transit_qty), 0),
-            ),
-            inventory_operator_id,
-        )
-        .one()
-    )
+    stocks = _apply_inventory_operator_filter(db.query(InventoryStock), inventory_operator_id)
+    total_current_qty, total_in_transit_qty, low_stock_total = stocks.with_entities(
+        func.coalesce(func.sum(InventoryStock.current_qty), 0),
+        func.coalesce(func.sum(InventoryStock.in_transit_qty), 0),
+        func.count(case((InventoryStock.current_qty <= low_stock_threshold, 1))),
+    ).one()
 
     product_sq = _build_product_catalog_subquery(db)
-    low_stock_query = (
-        _apply_inventory_operator_filter(
-            db.query(InventoryStock, product_sq.c.product_name)
-            .outerjoin(
-                product_sq,
-                (product_sq.c.product_code == InventoryStock.product_code)
-                & (product_sq.c.color == InventoryStock.color),
-            ),
-            inventory_operator_id,
+    low_stock_rows = (
+        stocks.add_columns(product_sq.c.product_name)
+        .outerjoin(
+            product_sq,
+            (product_sq.c.product_code == InventoryStock.product_code)
+            & (product_sq.c.color == InventoryStock.color),
         )
         .filter(InventoryStock.current_qty <= low_stock_threshold)
         .order_by(
@@ -297,10 +279,6 @@ def _build_inventory_health(
             InventoryStock.updated_at.asc(),
             InventoryStock.id.asc(),
         )
-    )
-    low_stock_total = low_stock_query.count()
-    low_stock_rows = (
-        low_stock_query
         .offset((low_stock_page - 1) * low_stock_page_size)
         .limit(low_stock_page_size)
         .all()
@@ -431,14 +409,19 @@ def get_dashboard_overview(
     now = datetime.now()
     start_of_today = now.replace(hour=0, minute=0, second=0, microsecond=0)
     sync_window_start = now - timedelta(hours=SYNC_WINDOW_HOURS)
+    inventory_health = _build_inventory_health(
+        db,
+        low_stock_threshold=low_stock_threshold,
+        low_stock_page=low_stock_page,
+        low_stock_page_size=low_stock_page_size,
+        inventory_operator_id=inventory_operator_id,
+    )
     return DashboardOverviewResponse(
         summary=_build_summary(
             db,
             start_of_today=start_of_today,
-            sync_window_start=sync_window_start,
-            low_stock_threshold=low_stock_threshold,
+            low_stock_count=inventory_health.low_stock_total,
             submit_user_id=submit_user_id,
-            inventory_operator_id=inventory_operator_id,
         ),
         payment_status_overview=_build_payment_status_overview(
             db,
@@ -450,13 +433,7 @@ def get_dashboard_overview(
             order_end_at=order_end_at,
             submit_user_id=submit_user_id,
         ),
-        inventory_health=_build_inventory_health(
-            db,
-            low_stock_threshold=low_stock_threshold,
-            low_stock_page=low_stock_page,
-            low_stock_page_size=low_stock_page_size,
-            inventory_operator_id=inventory_operator_id,
-        ),
+        inventory_health=inventory_health,
         sync_health=_build_sync_health(db, sync_window_start=sync_window_start),
         exception_lists=_build_exception_lists(db, sync_window_start=sync_window_start),
     )
