@@ -1681,7 +1681,7 @@ def find_duplicate_orders(
     )
     query = apply_order_visibility_filter(query, user)
     orders = hydrate_order_item_summaries(db, query.limit(limit).all())
-    total = query.count()
+    total = len(orders) if len(orders) < limit else query.count()
     return orders, total
 
 
