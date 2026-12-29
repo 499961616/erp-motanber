@@ -130,33 +130,12 @@ def _build_summary(
     low_stock_count: int,
     submit_user_id: int | None = None,
 ) -> DashboardSummary:
-    today_order_count = (
-        _apply_order_submit_user_filter(
-            db.query(func.count(Order.id)).filter(Order.created_at >= start_of_today),
-            submit_user_id,
-        )
-        .scalar()
-        or 0
-    )
-    in_progress_order_count = (
-        _apply_order_submit_user_filter(
-            db.query(func.count(Order.id)).filter(Order.current_status.notin_(IN_PROGRESS_EXCLUDED_STATUSES)),
-            submit_user_id,
-        )
-        .scalar()
-        or 0
-    )
-    pending_admin_confirm_order_count = (
-        _apply_order_submit_user_filter(
-            db.query(func.count(Order.id)).filter(
-                Order.current_status == "CREATED",
-                Order.purchase_confirm_status == 0,
-            ),
-            submit_user_id,
-        )
-        .scalar()
-        or 0
-    )
+    counts = _apply_order_submit_user_filter(db.query(func.count(Order.id)), submit_user_id)
+    today_order_count, in_progress_order_count, pending_admin_confirm_order_count = db.query(
+        counts.filter(Order.created_at >= start_of_today).scalar_subquery(),
+        counts.filter(Order.current_status.notin_(IN_PROGRESS_EXCLUDED_STATUSES)).scalar_subquery(),
+        counts.filter(Order.current_status == "CREATED", Order.purchase_confirm_status == 0).scalar_subquery(),
+    ).one()
     return DashboardSummary(
         today_order_count=today_order_count,
         in_progress_order_count=in_progress_order_count,
