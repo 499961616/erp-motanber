@@ -1,6 +1,6 @@
 from datetime import datetime, timedelta
 
-from sqlalchemy import func, or_
+from sqlalchemy import case, func, or_
 from sqlalchemy.orm import Session, joinedload
 
 from app.core.auth import get_user_role_codes
@@ -250,8 +250,9 @@ def list_user_notifications(db: Session, *, user: User, page: int, page_size: in
         )
         .order_by(NotifyRecord.created_at.desc(), NotifyRecord.id.desc())
     )
-    total = query.count()
-    unread_total = query.filter(NotifyRecord.is_read != 1).count()
+    total, unread_total = query.order_by(None).with_entities(
+        func.count(), func.count(case((NotifyRecord.is_read != 1, 1)))
+    ).one()
     items = query.offset((page - 1) * page_size).limit(page_size).all()
     return items, total, unread_total
 
