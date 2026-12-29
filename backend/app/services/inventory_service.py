@@ -654,6 +654,7 @@ def create_inventory_stock(
     )
     db.add(item)
     db.flush()
+    stock_id = item.id
     _create_inventory_txn(
         db,
         stock=item,
@@ -670,7 +671,7 @@ def create_inventory_stock(
     except IntegrityError as exc:
         db.rollback()
         raise ValueError("STOCK_ALREADY_EXISTS") from exc
-    result = _build_stock_item_by_id(db, item.id)
+    result = _build_stock_item_by_id(db, stock_id)
     if result is None:
         raise ValueError("STOCK_NOT_FOUND")
     return result

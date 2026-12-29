@@ -987,10 +987,11 @@ def create_factory_preorder(
     )
     db.add(preorder)
     db.flush()
+    preorder_id = preorder.id
     for item in payload.items:
         db.add(
             FactoryPreorderItem(
-                preorder_id=preorder.id,
+                preorder_id=preorder_id,
                 product_name=item.product_name.strip(),
                 product_code=item.product_code.strip(),
                 goods_name=(item.goods_name or "").strip() or None,
@@ -1006,7 +1007,7 @@ def create_factory_preorder(
             )
         )
     db.commit()
-    return get_factory_preorder_detail(db, preorder.id)
+    return get_factory_preorder_detail(db, preorder_id)
 
 
 def _apply_factory_preorder_update(
