@@ -828,16 +828,6 @@ def get_factory_preorder_detail(db: Session, preorder_id: int) -> FactoryPreorde
         .order_by(FactoryPreorderAllocation.id.desc())
         .all()
     )
-    order_ids = {allocation.order_id for allocation in allocations}
-    allocation_preorder_ids = {allocation.preorder_id for allocation in allocations}
-    order_no_by_id = {
-        order.id: order.order_no
-        for order in db.query(Order).filter(Order.id.in_(order_ids)).all()
-    } if order_ids else {}
-    preorder_by_id = {
-        row.id: row
-        for row in db.query(FactoryPreorder).filter(FactoryPreorder.id.in_(allocation_preorder_ids)).all()
-    } if allocation_preorder_ids else {}
     shipments = (
         db.query(FactoryPreorderShipment)
         .filter(FactoryPreorderShipment.preorder_id == preorder_id)
@@ -876,11 +866,12 @@ def get_factory_preorder_detail(db: Session, preorder_id: int) -> FactoryPreorde
     base["productions"] = [FactoryPreorderProductionResponse.model_validate(row) for row in productions]
     base["stops"] = [FactoryPreorderStopResponse.model_validate(row) for row in stops]
     base["payments"] = [FactoryPreorderPaymentResponse.model_validate(row) for row in payments]
+    order_no_by_id = {order.id: order.order_no for order in child_orders}
     base["allocations"] = [
         _build_allocation_response(
             row,
             order_no_by_id.get(row.order_id),
-            preorder_by_id.get(row.preorder_id),
+            preorder,
         )
         for row in allocations
     ]
