@@ -531,6 +531,7 @@ const currentStockSparkline = [28, 46, 34, 55, 41, 50, 44, 64, 58, 72, 90, 74, 6
 const transitStockSparkline = [20, 30, 24, 38, 26, 34, 28, 42, 36, 48, 66, 54, 58, 62, 80];
 
 let refreshTimer = null;
+let unmounted = false;
 
 const fallbackOverview = {
   summary: {
@@ -1224,12 +1225,14 @@ onMounted(async () => {
     lowStockThreshold.value = savedThreshold;
   }
   await Promise.all([refreshAll(), fetchProductTree()]);
+  if (unmounted) return;
   refreshTimer = window.setInterval(() => {
     refreshAll();
   }, 60 * 1000);
 });
 
 onBeforeUnmount(() => {
+  unmounted = true;
   if (refreshTimer) {
     window.clearInterval(refreshTimer);
   }
