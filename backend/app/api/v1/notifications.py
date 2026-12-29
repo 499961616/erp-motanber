@@ -25,9 +25,11 @@ from app.services.notification_service import (
 router = APIRouter()
 
 
-def _build_notification_item(db: Session, item) -> NotificationItem:
+def _build_notification_item(db: Session, item, order_numbers: dict[int, str] | None = None) -> NotificationItem:
     order_no = None
-    if item.order_id:
+    if order_numbers is not None:
+        order_no = order_numbers.get(item.order_id)
+    elif item.order_id:
         order = db.query(Order.id, Order.order_no).filter(Order.id == item.order_id).first()
         order_no = order.order_no if order else None
     return NotificationItem(
@@ -58,8 +60,12 @@ def get_notifications(
     user: User = Depends(get_current_user),
 ):
     items, total, unread_total = list_user_notifications(db, user=user, page=page, page_size=page_size)
+    order_ids = {item.order_id for item in items if item.order_id}
+    order_numbers = {}
+    if order_ids:
+        order_numbers = dict(db.query(Order.id, Order.order_no).filter(Order.id.in_(order_ids)).all())
     return NotificationListResponse(
-        items=[_build_notification_item(db, item) for item in items],
+        items=[_build_notification_item(db, item, order_numbers) for item in items],
         total=total,
         unread_total=unread_total,
     )
