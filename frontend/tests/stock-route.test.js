@@ -8,16 +8,16 @@ import { buildSkuKey, normalizeSkuKeyPart } from "../src/utils/common.js";
 const source = await readFile(new URL("../src/views/InventoryPage.vue", import.meta.url), "utf8");
 const setup = source.split("<script setup>")[1].split("</script>")[0].replace(/^import [^;]+;/gm, "");
 
-function inventory(t, options = async () => ({})) {
+function inventory(t, options = async () => ({}), stocks = () => ({})) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const calls = [];
   let mount;
-  const state = runInNewContext(setup + "\n({stockFilters, handleStockSearch, resetStockFilters})", {
+  const state = runInNewContext(setup + "\n({stockFilters, loadStocks, handleStockSearch, resetStockFilters})", {
     computed, nextTick, reactive, ref, watch, buildSkuKey, normalizeSkuKeyPart, setTimeout, clearTimeout,
     onMounted(fn) { mount = fn; },
     useRouter: () => ({}), useRoute: () => ({ name: "inventory", query: { low_stock_threshold: "5" } }),
     getCurrentUser: () => ({}), hasAnyRole: () => true, getOrderFormOptions: options,
-    getInventoryStocks(params) { calls.push(params); return {}; }
+    getInventoryStocks(params) { calls.push(params); return stocks(calls.length); }
   });
   return { ...state, mount, calls };
 }
@@ -62,5 +62,34 @@ test("failed options do not suppress the route filter search", async (t) => {
   const page = inventory(t, async () => { throw new Error("options"); });
   await assert.rejects(page.mount(), /options/);
   t.mock.timers.tick(300);
+  assert.equal(page.calls.length, 1);
+});
+
+test("options finishing after a failed stock request trigger a retry", async (t) => {
+  const options = Promise.withResolvers();
+  const page = inventory(t, () => options.promise, async attempt => {
+    if (attempt === 1) throw new Error("stocks");
+    return {};
+  });
+  const mounted = page.mount();
+  await nextTick();
+  await assert.rejects(page.loadStocks(), /stocks/);
+  options.resolve({});
+  await mounted;
+  t.mock.timers.tick(300);
+  assert.deepEqual(page.calls.map(p => p.low_stock_threshold), [5, 5]);
+});
+
+test("options finishing during a stock request do not duplicate it", async (t) => {
+  const options = Promise.withResolvers();
+  const stocks = Promise.withResolvers();
+  const page = inventory(t, () => options.promise, () => stocks.promise);
+  const mounted = page.mount();
+  await nextTick();
+  t.mock.timers.tick(300);
+  options.resolve({});
+  await new Promise(resolve => setImmediate(resolve));
+  stocks.resolve({});
+  await mounted;
   assert.equal(page.calls.length, 1);
 });

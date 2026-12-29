@@ -522,7 +522,7 @@ const claimingStockId = ref(null);
 const unclaimingStockId = ref(null);
 const dashboardVisibilityUpdatingId = ref(null);
 let stockSearchDebounceTimer = null;
-let stockRequestStarted = false;
+let stocksLoaded = false;
 
 const stockDialog = reactive({
   visible: false,
@@ -775,7 +775,6 @@ async function loadBaseOptions() {
 
 async function loadStocks() {
   clearTimeout(stockSearchDebounceTimer);
-  stockRequestStarted = true;
   const [productCode, color] = parseSkuKey(stockFilters.sku_key);
   loading.stocks = true;
   try {
@@ -796,6 +795,7 @@ async function loadStocks() {
         ? Number(stockFilters.low_stock_threshold)
         : undefined
     });
+    stocksLoaded = true;
     stockRows.value = response.items || [];
     selectedStockRows.value = [];
     stockPagination.total = response.total || 0;
@@ -1294,7 +1294,7 @@ async function openTransactionDrawer(row) {
 onMounted(async () => {
   applyFiltersFromRouteQuery();
   await loadBaseOptions();
-  if (!stockRequestStarted) await loadStocks();
+  if (!stocksLoaded && !loading.stocks) await loadStocks();
 });
 </script>
 
