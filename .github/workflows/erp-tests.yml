@@ -1,0 +1,31 @@
+name: ERP tests
+on:
+  pull_request:
+    branches: [master]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Backend tests
+        working-directory: backend
+        run: |
+          python -m pip install -r requirements.txt pytest==9.2.0 httpx==0.29.0
+          python -m pytest tests -q
+      - name: Frontend tests and build
+        working-directory: frontend
+        run: |
+          npm ci
+          node --test
+          npm run build
