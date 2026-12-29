@@ -226,7 +226,7 @@ def create_captcha_balance_low_notifications(
     return created
 
 
-def list_user_notifications(db: Session, *, user: User, page: int, page_size: int):
+def list_user_notifications(db: Session, *, user: User, page: int, page_size: int, count_only: bool = False):
     latest_order_notification_ids = (
         db.query(func.max(NotifyRecord.id).label("id"))
         .filter(
@@ -253,6 +253,8 @@ def list_user_notifications(db: Session, *, user: User, page: int, page_size: in
     total, unread_total = query.order_by(None).with_entities(
         func.count(), func.count(case((NotifyRecord.is_read != 1, 1)))
     ).one()
+    if count_only:
+        return [], total, unread_total
     items = query.offset((page - 1) * page_size).limit(page_size).all()
     return items, total, unread_total
 

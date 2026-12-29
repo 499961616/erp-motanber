@@ -412,7 +412,8 @@ async function fetchUnreadCount() {
   try {
     const response = await getNotifications({
       page: 1,
-      page_size: 1
+      page_size: 1,
+      count_only: true
     });
     notificationStore.setUnreadCount(Number(response.unread_total || 0));
   } catch {
