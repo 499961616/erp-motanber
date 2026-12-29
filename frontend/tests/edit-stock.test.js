@@ -20,22 +20,29 @@ for (const count of [1, 2]) {
     const form = reactive({});
     const orderItems = ref([]);
     const calls = [];
+    const screenshots = count === 1 ? [{ id: 9 }, { id: 4 }] : [];
+    const existingScreenshots = ref([{ id: 99 }]);
+    let requests = 0;
     const items = Array.from({ length: count }, (_, i) => ({ product_code: String(i), color: "red" }));
     const refs = Object.fromEntries(("requestedPreorder isEdit editingId editingPurchaseConfirmed editingPurchaseSource " +
       "editingRequestedPreorderId editingRequestedPreorderCountry deletingAttachmentId editingItemCount " +
       "selectedCountryWarehousePath editTransferScreenshots productOptionsLoading selectedSkuKey dialogVisible " +
       "formRef singleProductKeyword canManageCommercialFields").split(" ").map(name => [name, ref(null)]));
     const page = runInNewContext(setup, {
-      ...refs, form, orderItems, formOptions: {}, productOptionsRequestToken: 0,
+      ...refs, existingScreenshots, form, orderItems, formOptions: {}, productOptionsRequestToken: 0,
       watch, reactive, normalizeSkuKeyPart, buildSkuKey,
       isMultiItemEdit: computed(() => refs.isEdit.value && refs.editingItemCount.value > 1),
-      getOrderDetail: async () => ({ order_items: items, country: "MY", erp_warehouse_region: "R", erp_warehouse_address: "A" }),
+      getOrderDetail: async () => ({ screenshot_files: screenshots, order_items: items, country: "MY", erp_warehouse_region: "R", erp_warehouse_address: "A" }),
       getInventoryStocks(params) { calls.push(params); return new Promise(() => {}); },
       getOrderAvailableProducts: async () => [],
       getSkuOptionsForItem: () => [{ ...items[0], value: "sku" }],
-      resetScreenshotState() {}, syncSkuSelectionFromForm() {}, loadExistingAttachments() {}
+      resetScreenshotState() {}, syncSkuSelectionFromForm() {},
+      async getOrderAttachments() { requests++; return { items: screenshots }; }
     });
     await page.openEditDialog({ id: 1 });
+    assert.deepEqual(existingScreenshots.value, screenshots);
+    t.diagnostic("Extra screenshot requests: " + requests);
+    assert.equal(requests, 0);
     const initial = calls.length;
     page.handleCountryWarehousePathChange(["MY", "R", "B"]);
     await nextTick();

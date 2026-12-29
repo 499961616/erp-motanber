@@ -1858,7 +1858,6 @@ import {
   deleteOrderAttachment,
   deleteOrderTransferScreenshot,
   downloadOrderImportTemplate,
-  getOrderAttachments,
   getOrderDetail,
   getOrderList,
   getOrderLogs,
@@ -3610,11 +3609,6 @@ async function fetchDetailLogs(orderId, requestToken) {
   }
 }
 
-async function loadExistingAttachments(orderId) {
-  const response = await getOrderAttachments(orderId);
-  existingScreenshots.value = response.items || [];
-}
-
 function openCreateDialog() {
   isEdit.value = false;
   editingId.value = null;
@@ -3754,7 +3748,7 @@ async function openEditDialog(row) {
   } else {
     selectedSkuKey.value = "";
   }
-  await loadExistingAttachments(row.id);
+  existingScreenshots.value = editDetail.screenshot_files || [];
   dialogVisible.value = true;
 }
 
